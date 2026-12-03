@@ -40,13 +40,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       # A plain `cargo build` takes no dev-dependencies, so it compiles what a consumer actually gets:
-      # a hole in `[dependencies]`'s trimmed Bevy feature list cannot hide behind the tests' features.
+      # a dependency (serde_json, sha2) that leaked out of `[dev-dependencies]` would fail here.
       - name: Build with only the declared features
         run: cargo build
 
       - uses: taiki-e/install-action@nextest
       - name: Test
         run: cargo nextest run --no-fail-fast
+
+      # The optimiser is where a fused multiply-add or a reassociated sum would break the bit-for-bit replay of the
+      # golden files, so they run optimised too.
+      - name: Test (release)
+        run: cargo nextest run --release --no-fail-fast
 
       # nextest does not run doctests.
       - name: Doctests
