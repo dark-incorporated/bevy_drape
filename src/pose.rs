@@ -1,0 +1,105 @@
+//! The pose: the body-driven inputs of a substep, already in the cloth's model space.
+//!
+//! The reference's pose layer (skinning the pins, the backstop and the colliders by the joint transforms)
+//! produces these at the two ends of a frame; the step interpolates between them. Skinning is not in this
+//! crate yet.
+
+use crate::real::Real;
+use crate::rig::Rig;
+use core::fmt;
+
+/// The pose inputs at one instant. Each array is in the order of the rig's rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pose<T> {
+    /// Where every particle's skinned rest position is now, `N`. A pin's value is its position.
+    pub target: Vec<[T; 3]>,
+    /// The surface point behind each backstop row, `K`.
+    pub backstop_position: Vec<[T; 3]>,
+    /// Its normal, `K`. Unit length at a pose (the interpolated one is not exactly).
+    pub backstop_normal: Vec<[T; 3]>,
+    /// One end of each capsule, `C`.
+    pub capsule_a: Vec<[T; 3]>,
+    /// The other end, `C`.
+    pub capsule_b: Vec<[T; 3]>,
+    /// The centre of each sphere, `P`.
+    pub sphere_centre: Vec<[T; 3]>,
+}
+
+/// A pose that does not fit the rig, or a value the step cannot use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoseError {
+    /// Which pose array, and what was wrong with it.
+    pub detail: String,
+}
+
+impl fmt::Display for PoseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pose does not fit the cloth: {}", self.detail)
+    }
+}
+
+impl std::error::Error for PoseError {}
+
+impl<T: Real> Pose<T> {
+    /// A pose with the right number of rows for `rig`, all at the origin.
+    pub fn zeros(rig: &Rig<T>) -> Self {
+        let a = rig.arrays();
+        let row = |n: usize| vec![[T::ZERO; 3]; n];
+        Self {
+            target: row(a.rest.len()),
+            backstop_position: row(a.backstop_particle.len()),
+            backstop_normal: row(a.backstop_particle.len()),
+            capsule_a: row(a.capsule_radius_m.len()),
+            capsule_b: row(a.capsule_radius_m.len()),
+            sphere_centre: row(a.sphere_radius_m.len()),
+        }
+    }
+
+    /// Checks the row counts against `rig`.
+    pub fn fits(&self, rig: &Rig<T>) -> Result<(), PoseError> {
+        let a = rig.arrays();
+        for (name, len, expected) in [
+            ("target", self.target.len(), a.rest.len()),
+            ("backstop_position", self.backstop_position.len(), a.backstop_particle.len()),
+            ("backstop_normal", self.backstop_normal.len(), a.backstop_particle.len()),
+            ("capsule_a", self.capsule_a.len(), a.capsule_radius_m.len()),
+            ("capsule_b", self.capsule_b.len(), a.capsule_radius_m.len()),
+            ("sphere_centre", self.sphere_centre.len(), a.sphere_radius_m.len()),
+        ] {
+            if len != expected {
+                return Err(PoseError { detail: format!("{name} has {len} rows, the cloth has {expected}") });
+            }
+        }
+        Ok(())
+    }
+
+    /// The same pose in another float type, every value rounded once.
+    pub fn cast<U: Real>(&self) -> Pose<U> {
+        let c = |s: &[[T; 3]]| s.iter().map(|r| r.map(|x| U::from_f64(x.to_f64()))).collect::<Vec<[U; 3]>>();
+        Pose {
+            target: c(&self.target),
+            backstop_position: c(&self.backstop_position),
+            backstop_normal: c(&self.backstop_normal),
+            capsule_a: c(&self.capsule_a),
+            capsule_b: c(&self.capsule_b),
+            sphere_centre: c(&self.sphere_centre),
+        }
+    }
+
+    /// `out = a + (b - a) * t`, every component of every array. The caller has checked all three fit the rig.
+    pub(crate) fn lerp_into(a: &Self, b: &Self, t: T, out: &mut Self) {
+        fn lerp<T: Real>(a: &[[T; 3]], b: &[[T; 3]], t: T, out: &mut [[T; 3]]) {
+            for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
+                for k in 0..3 {
+                    o[k] = a[k] + (b[k] - a[k]) * t;
+                }
+            }
+        }
+        lerp(&a.target, &b.target, t, &mut out.target);
+        lerp(&a.backstop_position, &b.backstop_position, t, &mut out.backstop_position);
+        lerp(&a.backstop_normal, &b.backstop_normal, t, &mut out.backstop_normal);
+        lerp(&a.capsule_a, &b.capsule_a, t, &mut out.capsule_a);
+        lerp(&a.capsule_b, &b.capsule_b, t, &mut out.capsule_b);
+        lerp(&a.sphere_centre, &b.sphere_centre, t, &mut out.sphere_centre);
+    }
+}

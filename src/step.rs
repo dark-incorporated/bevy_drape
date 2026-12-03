@@ -1,0 +1,374 @@
+//! The XPBD step: eight substeps of one coloured Gauss-Seidel pass at 480 Hz, in `f32` or `f64`.
+//!
+//! This is `golem_blender.dressing.xpbd.step` (Python, `f64`) written again, operation for operation; the
+//! golden files in `tests/golden/` hold the two together, and `f64` matches them bit for bit. The method is
+//! XPBD (Macklin, Müller and Chentanez, DOI 10.1145/2994258.2994272) with small steps (Macklin et al., DOI
+//! 10.1145/3309486.3340247): one iteration per substep, so a constraint's multiplier starts every substep at
+//! 0 and is not stored. The per-edge stretch, the pins at inverse mass 0 and the velocity update are those of
+//! Müller et al., *Position based dynamics* (DOI 10.1016/j.jvcir.2007.01.005); the tethers are the long range
+//! attachments of Kim, Chentanez and Müller-Fischer (DOI 10.2312/SCA/SCA12/305-310); the bend is Bergou et
+//! al.'s quadratic model (DOI 10.2312/SGP/SGP06/227-230) as a vector constraint with a rest residual.
+//!
+//! # The determinism contract
+//!
+//! Inside the step there is `+ - * /` and [`Real::sqrt`], nothing else: no `mul_add` (Rust does not fuse a
+//! multiply and an add unless asked, and this crate never asks), no trigonometry, no `exp`, no `powf`. Every sum
+//! is written out left to right, as the reference writes it. Constraints run in the order the rig stores them
+//! (colour 0's rows, then colour 1's, and so on); no particle occurs twice in a colour, so a row's reads do not
+//! depend on another row of its colour. Nothing is parallel.
+//!
+//! # One substep
+//!
+//! Substep `s` (0..8) reads the pose interpolated `t = (s + 1) / 8` of the way from the frame's first pose to
+//! its last (`a + (b - a) * t`, exact in binary), and does, in order:
+//!
+//! 1. **predict**: a free particle `p = (x + dt v) + g dt^2`; a pin `p = target`;
+//! 2. **distance**: every row, stretch and shear;
+//! 3. **bend**: every stencil, Bergou's quadratic bend with the rest residual;
+//! 4. **tethers**: a particle farther than its length from its anchor goes to the sphere round the anchor;
+//! 5. **max distance**: the same, round the skinned position;
+//! 6. **backstop**: a particle behind the offset plane is pushed to it along the normal;
+//! 7. **capsules**, then **spheres**, in listed order: a free particle inside one is pushed out to its surface;
+//! 8. **velocity**: `v = ((p - x) / dt) (1 - damping dt)`, and `x = p`.
+//!
+//! The tethers come after the distance and bend constraints and before the colliders, which must win: a
+//! particle inside the body is worse than one past its tether (the reference's revision log has the
+//! measurement).
+
+use crate::pose::{Pose, PoseError};
+use crate::real::Real;
+use crate::rig::Rig;
+use crate::{SUBSTEP_S, SUBSTEPS_PER_FRAME};
+use core::fmt;
+
+/// Positions and velocities of one cloth.
+#[derive(Debug, Clone, PartialEq)]
+pub struct State<T> {
+    /// Positions, `N`.
+    pub x: Vec<[T; 3]>,
+    /// Velocities, `N`.
+    pub v: Vec<[T; 3]>,
+}
+
+impl<T: Real> State<T> {
+    /// The rig's rest positions and zero velocity.
+    pub fn at_rest(rig: &Rig<T>) -> Self {
+        let rest = rig.arrays().rest.clone();
+        let v = vec![[T::ZERO; 3]; rest.len()];
+        Self { x: rest, v }
+    }
+}
+
+/// What a frame's colliders and limits did, for tests and tuning: how many particle corrections each made.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrameReport {
+    /// Per capsule, the particle pushes it made in the frame's eight substeps.
+    pub capsule_pushes: Vec<u32>,
+    /// Per sphere, the pushes it made.
+    pub sphere_pushes: Vec<u32>,
+    /// Tether corrections.
+    pub tether_pulls: u32,
+    /// Max-distance corrections.
+    pub max_distance_pulls: u32,
+    /// Backstop pushes.
+    pub backstop_pushes: u32,
+}
+
+/// A frame the step cannot run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepError {
+    /// The state has the wrong number of particles.
+    State {
+        /// The cloth.
+        cloth: String,
+        /// What was wrong.
+        detail: String,
+    },
+    /// A pose does not fit.
+    Pose {
+        /// The cloth.
+        cloth: String,
+        /// Which pose.
+        which: &'static str,
+        /// What was wrong.
+        error: PoseError,
+    },
+}
+
+impl fmt::Display for StepError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::State { cloth, detail } => write!(f, "cloth {cloth:?}: state does not fit: {detail}"),
+            Self::Pose { cloth, which, error } => write!(f, "cloth {cloth:?}: the {which} pose: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StepError {}
+
+/// A rig compiled for stepping: the constants the step derives from it, computed once, and the scratch it
+/// works in. A frame allocates nothing.
+#[derive(Debug, Clone)]
+pub struct ClothSim<T: Real> {
+    rig: Rig<T>,
+    dt: T,
+    gravity_dt2: [T; 3],
+    damping: T,
+    /// `(w_a + w_b) + alpha / dt^2`, per distance row.
+    distance_den: Vec<T>,
+    /// `w_j K_j`, per stencil.
+    bend_wk: Vec<[T; 4]>,
+    /// `alpha / dt^2 + sum_j w_j K_j K_j`, per stencil.
+    bend_den: Vec<T>,
+    p: Vec<[T; 3]>,
+    pose: Pose<T>,
+    report: FrameReport,
+}
+
+#[inline(always)]
+fn dot<T: Real>(a: [T; 3], b: [T; 3]) -> T {
+    (a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]
+}
+
+#[inline(always)]
+fn length<T: Real>(a: [T; 3]) -> T {
+    dot(a, a).sqrt()
+}
+
+#[inline(always)]
+fn sub<T: Real>(a: [T; 3], b: [T; 3]) -> [T; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+impl<T: Real> ClothSim<T> {
+    /// Compiles `rig`.
+    pub fn new(rig: Rig<T>) -> Self {
+        let dt = T::from_f64(SUBSTEP_S);
+        let dt2 = dt * dt;
+        let a = rig.arrays();
+        let w = &a.inverse_mass;
+        let gravity_dt2 = a.gravity_mps2.map(|g| g * dt2);
+        let damping = T::ONE - a.damping_per_s * dt;
+        let distance_den = a
+            .distance_pairs
+            .iter()
+            .zip(&a.distance_compliance)
+            .map(|(pair, &alpha)| (w[pair[0] as usize] + w[pair[1] as usize]) + alpha / dt2)
+            .collect();
+        let mut bend_wk = Vec::with_capacity(a.bend_ids.len());
+        let mut bend_den = Vec::with_capacity(a.bend_ids.len());
+        for ((ids, k), &alpha) in a.bend_ids.iter().zip(&a.bend_k).zip(&a.bend_compliance) {
+            let wk = [0, 1, 2, 3].map(|j| w[ids[j] as usize] * k[j]);
+            let mut den = alpha / dt2;
+            for j in 0..4 {
+                den = den + wk[j] * k[j];
+            }
+            bend_wk.push(wk);
+            bend_den.push(den);
+        }
+        let pose = Pose::zeros(&rig);
+        let report = FrameReport {
+            capsule_pushes: vec![0; a.capsule_radius_m.len()],
+            sphere_pushes: vec![0; a.sphere_radius_m.len()],
+            ..FrameReport::default()
+        };
+        let p = vec![[T::ZERO; 3]; a.rest.len()];
+        Self { dt, gravity_dt2, damping, distance_den, bend_wk, bend_den, p, pose, report, rig }
+    }
+
+    /// The rig this simulation runs.
+    pub fn rig(&self) -> &Rig<T> {
+        &self.rig
+    }
+
+    /// What the last frame's colliders and limits did.
+    pub fn report(&self) -> &FrameReport {
+        &self.report
+    }
+
+    /// One frame, from the pose `first` to the pose `last`: eight substeps, in place.
+    pub fn step_frame(
+        &mut self,
+        state: &mut State<T>,
+        first: &Pose<T>,
+        last: &Pose<T>,
+    ) -> Result<&FrameReport, StepError> {
+        let cloth = || self.rig.arrays().name.clone();
+        let n = self.rig.particle_count();
+        if state.x.len() != n || state.v.len() != n {
+            return Err(StepError::State {
+                cloth: cloth(),
+                detail: format!(
+                    "x has {} rows and v has {}, the cloth has {n} particles",
+                    state.x.len(),
+                    state.v.len()
+                ),
+            });
+        }
+        for (which, pose) in [("first", first), ("last", last)] {
+            pose.fits(&self.rig).map_err(|error| StepError::Pose { cloth: cloth(), which, error })?;
+        }
+        self.report.capsule_pushes.fill(0);
+        self.report.sphere_pushes.fill(0);
+        self.report.tether_pulls = 0;
+        self.report.max_distance_pulls = 0;
+        self.report.backstop_pushes = 0;
+        for s in 0..SUBSTEPS_PER_FRAME {
+            let t = T::from_f64((s + 1) as f64 / SUBSTEPS_PER_FRAME as f64);
+            Pose::lerp_into(first, last, t, &mut self.pose);
+            self.substep(state);
+        }
+        Ok(&self.report)
+    }
+
+    fn substep(&mut self, state: &mut State<T>) {
+        let Self { rig, dt, gravity_dt2, damping, distance_den, bend_wk, bend_den, p, pose, report } = self;
+        let a = rig.arrays();
+        let w = &a.inverse_mass;
+        let (x, v) = (&mut state.x, &mut state.v);
+
+        // 1. Predict. A pin is set here once: its inverse mass is 0, so nothing below moves it.
+        for i in 0..p.len() {
+            if w[i] > T::ZERO {
+                for k in 0..3 {
+                    p[i][k] = (x[i][k] + *dt * v[i][k]) + gravity_dt2[k];
+                }
+            } else {
+                p[i] = pose.target[i];
+            }
+        }
+
+        // 2. Distance constraints, in the rig's order.
+        for (row, pair) in a.distance_pairs.iter().enumerate() {
+            let (ia, ib) = (pair[0] as usize, pair[1] as usize);
+            let (pa, pb) = (p[ia], p[ib]);
+            let d = sub(pa, pb);
+            let l = length(d);
+            if l > T::ZERO {
+                let delta = (a.distance_rest_m[row] - l) / distance_den[row];
+                let ca = w[ia] * delta;
+                let cb = w[ib] * delta;
+                for k in 0..3 {
+                    let n = d[k] / l;
+                    p[ia][k] = pa[k] + ca * n;
+                    p[ib][k] = pb[k] - cb * n;
+                }
+            }
+        }
+
+        // 3. Bend stencils, in the rig's order.
+        for (row, ids) in a.bend_ids.iter().enumerate() {
+            let q = ids.map(|i| i as usize);
+            let (k, wk, den, rest) = (a.bend_k[row], bend_wk[row], bend_den[row], a.bend_rest_m[row]);
+            for axis in 0..3 {
+                let c = (((k[0] * p[q[0]][axis] + k[1] * p[q[1]][axis]) + k[2] * p[q[2]][axis])
+                    + k[3] * p[q[3]][axis])
+                    - rest[axis];
+                let delta = (-c) / den;
+                for j in 0..4 {
+                    p[q[j]][axis] = p[q[j]][axis] + wk[j] * delta;
+                }
+            }
+        }
+
+        // 4. Tethers. Every anchor is a pin, which no row moves, so the order does not matter.
+        for ((&i, &anchor), &limit) in a.tether_particle.iter().zip(&a.tether_anchor).zip(&a.tether_length_m)
+        {
+            let (i, anchor) = (i as usize, anchor as usize);
+            let c = p[anchor];
+            let d = sub(p[i], c);
+            let l = length(d);
+            if l > limit {
+                report.tether_pulls += 1;
+                for k in 0..3 {
+                    p[i][k] = c[k] + (d[k] / l) * limit;
+                }
+            }
+        }
+
+        // 5. Max distance, round the skinned position.
+        for (&i, &limit) in a.max_distance_particle.iter().zip(&a.max_distance_m) {
+            let i = i as usize;
+            let c = pose.target[i];
+            let d = sub(p[i], c);
+            let l = length(d);
+            if l > limit {
+                report.max_distance_pulls += 1;
+                for k in 0..3 {
+                    p[i][k] = c[k] + (d[k] / l) * limit;
+                }
+            }
+        }
+
+        // 6. Backstop. The interpolated normal is not exactly unit length, so the push divides by n . n. A
+        // row that does not push still writes `q + n * 0`, as the reference does.
+        for (row, (&i, &offset)) in a.backstop_particle.iter().zip(&a.backstop_offset_m).enumerate() {
+            let i = i as usize;
+            let (s, n) = (pose.backstop_position[row], pose.backstop_normal[row]);
+            let q = p[i];
+            let depth = dot(n, sub(q, s));
+            let penetration = depth + offset;
+            let inside = penetration < T::ZERO;
+            let push = if inside { (-penetration) / dot(n, n) } else { T::ZERO };
+            if inside {
+                report.backstop_pushes += 1;
+            }
+            for k in 0..3 {
+                p[i][k] = q[k] + n[k] * push;
+            }
+        }
+
+        // 7. Capsules in listed order, then spheres.
+        for (c, &radius) in a.capsule_radius_m.iter().enumerate() {
+            let (ca, cb) = (pose.capsule_a[c], pose.capsule_b[c]);
+            let ab = sub(cb, ca);
+            let ab2 = dot(ab, ab);
+            let mut pushes = 0;
+            for i in 0..p.len() {
+                if w[i] > T::ZERO {
+                    let along = dot(sub(p[i], ca), ab) / ab2;
+                    // min(max(along, 0), 1), with a NaN (a capsule of no length) left as it is.
+                    let along = if along < T::ZERO { T::ZERO } else { along };
+                    let along = if along > T::ONE { T::ONE } else { along };
+                    let q = [ca[0] + ab[0] * along, ca[1] + ab[1] * along, ca[2] + ab[2] * along];
+                    pushes += push_out(&mut p[i], q, radius);
+                }
+            }
+            report.capsule_pushes[c] += pushes;
+        }
+        for (c, &radius) in a.sphere_radius_m.iter().enumerate() {
+            let q = pose.sphere_centre[c];
+            let mut pushes = 0;
+            for i in 0..p.len() {
+                if w[i] > T::ZERO {
+                    pushes += push_out(&mut p[i], q, radius);
+                }
+            }
+            report.sphere_pushes[c] += pushes;
+        }
+
+        // 8. Velocity.
+        for i in 0..p.len() {
+            for k in 0..3 {
+                v[i][k] = ((p[i][k] - x[i][k]) / *dt) * *damping;
+                x[i][k] = p[i][k];
+            }
+        }
+    }
+}
+
+/// A free particle inside `radius` of `nearest` goes to the sphere's surface, along the line from it; one exactly
+/// on `nearest` has no direction and stays. Returns 1 if it moved.
+#[inline(always)]
+fn push_out<T: Real>(p: &mut [T; 3], nearest: [T; 3], radius: T) -> u32 {
+    let d = sub(*p, nearest);
+    let l = length(d);
+    if l < radius && l > T::ZERO {
+        for k in 0..3 {
+            p[k] = nearest[k] + (d[k] / l) * radius;
+        }
+        1
+    } else {
+        0
+    }
+}
