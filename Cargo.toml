@@ -1,0 +1,33 @@
+[package]
+name = "bevy_drape"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+description = "XPBD cloth for the capes, skirts and dresses of a glTF character: a plain-function step, generic over f32 and f64, that replays its Python reference's golden files bit for bit."
+license = "MIT OR Apache-2.0"
+authors = ["C. Thomas Brittain <cthomasbrittain@yahoo.com>"]
+repository = "https://github.com/dark-incorporated/bevy_drape"
+documentation = "https://docs.rs/bevy_drape"
+readme = "README.md"
+keywords = ["bevy", "cloth", "xpbd", "simulation", "gltf"]
+categories = ["game-development", "simulation"]
+# Everything a consumer needs and nothing else; `tests/` (the golden files) and `benches/` never ship.
+include = ["/src/**", "/Cargo.toml", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
+
+[dependencies]
+# None. The step is plain functions; Bevy arrives with the runtime (a later release).
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+unwrap_used = "warn"
+expect_used = "warn"
+
+[package.metadata.docs.rs]
+all-features = true

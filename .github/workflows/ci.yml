@@ -1,0 +1,63 @@
+# CI for bevy_drape. Every job runs on the self-hosted runner labelled `big`.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: fmt + clippy + doc
+    runs-on: [self-hosted, big]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  build:
+    name: build (standalone) + test
+    needs: lint
+    runs-on: [self-hosted, big]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # A plain `cargo build` takes no dev-dependencies, so it compiles what a consumer actually gets:
+      # a hole in `[dependencies]`'s trimmed Bevy feature list cannot hide behind the tests' features.
+      - name: Build with only the declared features
+        run: cargo build
+
+      - uses: taiki-e/install-action@nextest
+      - name: Test
+        run: cargo nextest run --no-fail-fast
+
+      # nextest does not run doctests.
+      - name: Doctests
+        run: cargo test --doc
+
+  wasm:
+    name: wasm32 library build
+    needs: lint
+    runs-on: [self-hosted, big]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo build --lib --target wasm32-unknown-unknown
