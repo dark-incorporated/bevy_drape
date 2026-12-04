@@ -22,7 +22,7 @@ use core::fmt;
 /// The extension's name.
 pub const EXTENSION: &str = "DARKINC_xpbd_cloth";
 /// The only `specVersion` this reads.
-pub const SPEC_VERSION: &str = "1.0";
+pub const SPEC_VERSION: &str = "2.0";
 /// Substeps a second the file's step runs at: 8 substeps of 1/480 s a 60 Hz frame.
 pub const SUBSTEP_HZ: u64 = 480;
 /// Substeps in a frame the file names.
@@ -100,6 +100,8 @@ pub enum ExportRule {
     ColourEndsInvalid,
     /// A backstop that reads a cloth that is not before it.
     BackstopClothNotInner,
+    /// Backstop rows that are not each on the skin or on a cloth below, once.
+    BackstopRowsNotPartitioned,
     /// A cloth naming a skin the file does not have.
     ClothNamesNoSkin,
     /// An extension in `extensionsRequired`.
@@ -139,6 +141,7 @@ impl ExportRule {
             Self::RowsNotOnePerFreeParticle => "rows_not_one_per_free_particle",
             Self::ColourEndsInvalid => "colour_ends_invalid",
             Self::BackstopClothNotInner => "backstop_cloth_not_inner",
+            Self::BackstopRowsNotPartitioned => "backstop_rows_not_partitioned",
             Self::ClothNamesNoSkin => "cloth_names_no_skin",
             Self::ExtensionRequiredNotUsed => "extension_required_not_used",
             Self::Malformed => "malformed_extension",
@@ -180,16 +183,25 @@ pub struct Solver {
     pub damping_per_s: f32,
 }
 
-/// Particles whose skin weights place the backstop surface: one row per free particle (`K` rows).
+/// The backstop rows that lie on the skin: each reads one triangle of the surface, posed as the body mesh is.
+///
+/// `A` rows of the backstop's `K`, on `V` vertices of the surface. The other rows read a cloth below
+/// ([`SimRow`]); each of the `K` is in one list, once.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackstopSkin {
-    /// The surface point behind each row in the rest model space, `K`.
+    /// The row of the backstop (`0..K`) each skin row is, `A`.
+    pub rows: Vec<u32>,
+    /// The triangle each row reads, three vertices of the surface, `A`.
+    pub corner: Vec<[u32; 3]>,
+    /// The barycentric weights of the row's surface point in its triangle, `A`.
+    pub share: Vec<[f32; 3]>,
+    /// How far the plane stands out along the triangle's normal, file units, `A`.
+    pub standoff: Vec<f32>,
+    /// The surface's vertices at rest, in the rest model space, `V`.
     pub position: Vec<[f32; 3]>,
-    /// Its outward normal in the rest model space, `K`.
-    pub normal: Vec<[f32; 3]>,
-    /// The skin joints (slots of the cloth's skin) that carry the row, `K`.
+    /// The skin joints (slots of the cloth's skin) that carry each vertex, `V`.
     pub joints: Vec<[u16; 4]>,
-    /// Their weights, `K`.
+    /// Their weights, `V`.
     pub weights: Vec<[f32; 4]>,
 }
 
@@ -617,25 +629,31 @@ fn read_cloth(
     }
     let mut backstop_particle = Vec::new();
     let mut backstop_offset_m = Vec::new();
-    let mut backstop = None;
-    if group_present(
-        &reader,
-        &[
-            "backstop.particle",
-            "backstop.position",
-            "backstop.normal",
-            "backstop.offset",
-            "backstop.joints",
-            "backstop.weights",
-        ],
-    )? {
+    if group_present(&reader, &["backstop.particle", "backstop.offset"])? {
         backstop_particle = reader.scalars::<u32>("backstop.particle")?;
         backstop_offset_m = reader.scalars::<f32>("backstop.offset")?;
+    }
+    let mut backstop = None;
+    let skin_paths =
+        ["backstop.skin.row", "backstop.skin.corner", "backstop.skin.share", "backstop.skin.standoff"];
+    let surface_paths = ["backstop.surface.position", "backstop.surface.joints", "backstop.surface.weights"];
+    let has_skin = group_present(&reader, &skin_paths)?;
+    if has_skin != group_present(&reader, &surface_paths)? {
+        return Err(refuse(
+            name,
+            ExportRule::MissingAccessor,
+            "backstop.skin and backstop.surface come together",
+        ));
+    }
+    if has_skin {
         backstop = Some(BackstopSkin {
-            position: reader.rows("backstop.position")?,
-            normal: reader.rows("backstop.normal")?,
-            joints: reader.rows("backstop.joints")?,
-            weights: reader.rows("backstop.weights")?,
+            rows: reader.scalars("backstop.skin.row")?,
+            corner: reader.rows("backstop.skin.corner")?,
+            share: reader.rows("backstop.skin.share")?,
+            standoff: reader.scalars("backstop.skin.standoff")?,
+            position: reader.rows("backstop.surface.position")?,
+            joints: reader.rows("backstop.surface.joints")?,
+            weights: reader.rows("backstop.surface.weights")?,
         });
     }
     let mut sim_rows = Vec::new();
@@ -754,9 +772,10 @@ fn read_cloth(
         finite(name, "particles.settled", flat3(s))?;
     }
     if let Some(b) = &backstop {
-        finite(name, "backstop.position", flat3(&b.position))?;
-        finite(name, "backstop.normal", flat3(&b.normal))?;
-        finite(name, "backstop.weights", flat4(&b.weights))?;
+        finite(name, "backstop.skin.share", flat3(&b.share))?;
+        finite(name, "backstop.skin.standoff", b.standoff.iter().copied())?;
+        finite(name, "backstop.surface.position", flat3(&b.position))?;
+        finite(name, "backstop.surface.weights", flat4(&b.weights))?;
     }
     for r in &sim_rows {
         finite(name, "backstop.sim", r.weights.into_iter().chain([r.standoff]))?;
@@ -828,15 +847,25 @@ fn read_cloth(
         disagree(
             name,
             &[
-                ("backstop.particle", backstop_particle.len()),
-                ("backstop.position", b.position.len()),
-                ("backstop.normal", b.normal.len()),
-                ("backstop.offset", backstop_offset_m.len()),
-                ("backstop.joints", b.joints.len()),
-                ("backstop.weights", b.weights.len()),
+                ("backstop.skin.row", b.rows.len()),
+                ("backstop.skin.corner", b.corner.len()),
+                ("backstop.skin.share", b.share.len()),
+                ("backstop.skin.standoff", b.standoff.len()),
+            ],
+        )?;
+        disagree(
+            name,
+            &[
+                ("backstop.surface.position", b.position.len()),
+                ("backstop.surface.joints", b.joints.len()),
+                ("backstop.surface.weights", b.weights.len()),
             ],
         )?;
     }
+    disagree(
+        name,
+        &[("backstop.particle", backstop_particle.len()), ("backstop.offset", backstop_offset_m.len())],
+    )?;
     if n > MAX_PARTICLES_PER_CLOTH {
         return Err(refuse(
             name,
@@ -886,7 +915,7 @@ fn read_cloth(
     };
     joints_in(name, "particles.pinJoints", skin, pin_joints.iter().flatten().copied(), joints)?;
     if let Some(b) = &backstop {
-        joints_in(name, "backstop.joints", skin, b.joints.iter().flatten().copied(), joints)?;
+        joints_in(name, "backstop.surface.joints", skin, b.joints.iter().flatten().copied(), joints)?;
     }
     joints_in(name, "colliders.capsules.joint", skin, capsules.iter().map(|c| c.joint), joints)?;
     joints_in(name, "colliders.spheres.joint", skin, spheres.iter().map(|s| s.joint), joints)?;
@@ -922,15 +951,39 @@ fn read_cloth(
             ));
         }
     }
-    if !sim_rows.is_empty() {
-        if backstop.is_none() {
+    let rows = backstop_particle.len();
+    if rows == 0 && (backstop.is_some() || !sim_rows.is_empty()) {
+        return Err(refuse(
+            name,
+            ExportRule::MissingAccessor,
+            "backstop rows name a backstop the cloth does not have",
+        ));
+    }
+    if let Some(b) = &backstop {
+        index_in(name, "backstop.skin.row", b.rows.iter().copied(), rows, false)?;
+        index_in(name, "backstop.skin.corner", b.corner.iter().flatten().copied(), b.position.len(), false)?;
+    }
+    index_in(name, "backstop.sim.row", sim_rows.iter().map(|r| r.row), rows, false)?;
+    if rows > 0 {
+        let mut named: Vec<u32> = backstop
+            .iter()
+            .flat_map(|b| b.rows.iter().copied())
+            .chain(sim_rows.iter().map(|r| r.row))
+            .collect();
+        named.sort_unstable();
+        let once = named.len() == rows && named.windows(2).all(|w| w[0] != w[1]);
+        if !once {
             return Err(refuse(
                 name,
-                ExportRule::MissingAccessor,
-                "backstop.sim names rows of a backstop the cloth does not have",
+                ExportRule::BackstopRowsNotPartitioned,
+                format!(
+                    "backstop.skin.row and backstop.sim.row must name each of the {rows} backstop rows once, they name {}",
+                    named.len()
+                ),
             ));
         }
-        index_in(name, "backstop.sim.row", sim_rows.iter().map(|r| r.row), backstop_particle.len(), false)?;
+    }
+    if !sim_rows.is_empty() {
         if let Some(inner) = sim_rows.iter().map(|r| r.cloth).filter(|&c| c as usize >= position).max() {
             return Err(refuse(
                 name,

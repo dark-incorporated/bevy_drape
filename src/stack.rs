@@ -8,7 +8,7 @@
 //! `golem_blender.dressing.xpbd.stack.ClothStack`, without the batch axis.
 
 use crate::export::FileCloth;
-use crate::pose::Pose;
+use crate::pose::{Pose, triangle_plane};
 use crate::rig::{Rig, RigError};
 use crate::skin::{self, SkinError, Skinning};
 use crate::step::{ClothSim, State, StepError};
@@ -92,6 +92,8 @@ pub struct Layer {
     /// What the file says about the cloth.
     pub cloth: FileCloth,
     sim: ClothSim<f32>,
+    /// The posed vertices of the backstop's skin triangles: scratch the pose layer fills each frame.
+    surface: Vec<[f32; 3]>,
     /// Positions and velocities of the particles.
     pub state: State<f32>,
     /// The body's pose at the end of the last window (the start of the next).
@@ -109,8 +111,8 @@ impl Layer {
     }
 
     /// The body's pose at the end of the last window the layer stepped: the pins' targets, the backstop surface
-    /// and the colliders as the cloth saw them. (A backstop row that reads a cloth below holds the value the
-    /// pose layer wrote, not the one the stack read.)
+    /// and the colliders as the cloth saw them. (A backstop row that reads a cloth below holds 0 here: the stack
+    /// puts what it read into copies of the pose, not into this one.)
     pub fn pose(&self) -> &Pose<f32> {
         &self.prev
     }
@@ -121,32 +123,6 @@ impl Layer {
 pub struct ClothStack {
     layers: Vec<Layer>,
     before: Vec<Vec<[f32; 3]>>,
-}
-
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-/// The point and unit normal of the triangle `corners` on the positions `x`, the point moved out along the
-/// normal by `standoff`; `None` for a triangle of zero area.
-fn surface(
-    x: &[[f32; 3]],
-    corners: [u32; 3],
-    share: [f32; 3],
-    standoff: f32,
-) -> Option<([f32; 3], [f32; 3])> {
-    let [a, b, c] = corners.map(|i| x[i as usize]);
-    let n = cross([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
-    let length = ((n[0] * n[0] + n[1] * n[1]) + n[2] * n[2]).sqrt();
-    if length > 0.0 {
-        let normal = [n[0] / length, n[1] / length, n[2] / length];
-        let point = core::array::from_fn(|k| {
-            ((share[0] * a[k] + share[1] * b[k]) + share[2] * c[k]) + standoff * normal[k]
-        });
-        Some((point, normal))
-    } else {
-        None
-    }
 }
 
 impl ClothStack {
@@ -176,6 +152,7 @@ impl ClothStack {
             }
             layers.push(Layer {
                 sim: ClothSim::new(rig),
+                surface: Vec::new(),
                 state,
                 prev: pose.clone(),
                 next: pose.clone(),
@@ -222,7 +199,7 @@ impl ClothStack {
             let source = layer.cloth.settled.as_deref().unwrap_or(rest);
             layer.state.x = skin::skin_particles(&layer.cloth, source, m);
             layer.state.v.iter_mut().for_each(|v| *v = [0.0; 3]);
-            skin::pose_layer(&layer.cloth, rest, m, &mut layer.prev)?;
+            skin::pose_layer(&layer.cloth, rest, m, &mut layer.surface, &mut layer.prev)?;
         }
         for (before, layer) in self.before.iter_mut().zip(&self.layers) {
             before.clone_from(&layer.state.x);
@@ -240,7 +217,13 @@ impl ClothStack {
         for (i, mats) in mats.iter().enumerate() {
             let (inner, rest) = self.layers.split_at_mut(i);
             let layer = &mut rest[0];
-            skin::pose_layer(&layer.cloth, &layer.sim.rig().arrays().rest, mats, &mut layer.next)?;
+            skin::pose_layer(
+                &layer.cloth,
+                &layer.sim.rig().arrays().rest,
+                mats,
+                &mut layer.surface,
+                &mut layer.next,
+            )?;
             if layer.reads.is_empty() {
                 layer.sim.step_substeps(&mut layer.state, &layer.prev, &layer.next, count)?;
             } else {
@@ -252,8 +235,9 @@ impl ClothStack {
                         (&mut layer.end, &inner[read.below].state.x),
                     ] {
                         for k in 0..read.rows.len() {
+                            let [a, b, c] = read.corners[k].map(|i| x[i as usize]);
                             let Some((point, normal)) =
-                                surface(x, read.corners[k], read.weights[k], read.standoff[k])
+                                triangle_plane(a, b, c, read.weights[k], read.standoff[k])
                             else {
                                 return Err(ClothError::Surface {
                                     cloth: layer.cloth.name.clone(),

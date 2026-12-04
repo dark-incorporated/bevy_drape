@@ -1,21 +1,21 @@
 //! The pose layer: the skinning matrices of a frame in, the step's [`Pose`] out.
 //!
 //! This is `golem_blender.dressing.xpbd.pose.pose_layer` in `f32`. The body's pose does everything to a cloth
-//! here and nothing inside the step: it skins the pinned particles' targets, carries the backstop surface and
-//! moves the colliders. Each sum is written out component by component, left to right, in slot order, as the
+//! here and nothing inside the step: it skins the pinned particles' targets, poses the triangles the backstop rows
+//! read and moves the colliders. Each sum is written out component by component, left to right, in slot order, as the
 //! reference writes it (no `dot`, no matrix type, no fused multiply-add), so the value is the same on every CPU.
 //!
 //! A skinning matrix maps the body's rest model space to the posed one: a point `p` goes to `R p + t`. In a
 //! game it is a joint's world matrix times its inverse bind matrix.
 
 use crate::export::{CapsuleSkin, FileCloth, SphereSkin};
-use crate::pose::Pose;
+use crate::pose::{Pose, triangle_plane};
 use core::fmt;
 
 /// A skinning matrix, row-major `[R | t]`: three rows of four.
 pub type Skinning = [[f32; 4]; 3];
 
-/// A pose the layer cannot make: the matrices do not fit the cloth's skin, or a blended normal has no length.
+/// A pose the layer cannot make: the matrices do not fit the cloth's skin, or a backstop triangle has no area.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkinError {
     /// The cloth.
@@ -63,10 +63,15 @@ pub fn blend(
 
 /// The step's inputs for the skinning matrices `mats` of the cloth's skin, written into `out` (which fits the
 /// cloth's rig). `rest` is the rig's rest positions.
+///
+/// A backstop row on the skin reads the triangle its three posed vertices make (`pose::triangle_plane`): the
+/// vertices are skinned once each into `surface`, a scratch the caller keeps between frames so that nothing is
+/// allocated after the first. The rows that read a cloth below are left as they are.
 pub fn pose_layer(
     cloth: &FileCloth,
     rest: &[[f32; 3]],
     mats: &[Skinning],
+    surface: &mut Vec<[f32; 3]>,
     out: &mut Pose<f32>,
 ) -> Result<(), SkinError> {
     let fail = |detail: String| SkinError { cloth: cloth.name.clone(), detail };
@@ -79,16 +84,19 @@ pub fn pose_layer(
         out.target[i] = blend(mats, cloth.pin_joints[i], cloth.pin_weights[i], *p, true);
     }
     if let Some(b) = &cloth.backstop {
-        for i in 0..b.position.len() {
-            out.backstop_position[i] = blend(mats, b.joints[i], b.weights[i], b.position[i], true);
-            let blended = blend(mats, b.joints[i], b.weights[i], b.normal[i], false);
-            let length =
-                ((blended[0] * blended[0] + blended[1] * blended[1]) + blended[2] * blended[2]).sqrt();
-            if length > 0.0 {
-                out.backstop_normal[i] = [blended[0] / length, blended[1] / length, blended[2] / length];
-            } else {
-                return Err(fail("the blended backstop normal of a particle has length 0".to_owned()));
-            }
+        surface.clear();
+        surface.extend(
+            (0..b.position.len()).map(|v| blend(mats, b.joints[v], b.weights[v], b.position[v], true)),
+        );
+        for (k, &row) in b.rows.iter().enumerate() {
+            let [a, bb, c] = b.corner[k].map(|v| surface[v as usize]);
+            let Some((point, normal)) = triangle_plane(a, bb, c, b.share[k], b.standoff[k]) else {
+                return Err(fail(format!(
+                    "backstop row {row} lies on a triangle that has collapsed to zero area"
+                )));
+            };
+            out.backstop_position[row as usize] = point;
+            out.backstop_normal[row as usize] = normal;
         }
     }
     for (i, CapsuleSkin { joint, a, b }) in cloth.capsules.iter().enumerate() {
