@@ -1,0 +1,499 @@
+//! The reader refuses what the writer's own reader refuses, by the same rule names. Each case takes a fixture that
+//! `golem_mcp` wrote, breaks it in one way (a JSON edit, or a patch of the BIN chunk), and expects that rule.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use bevy::gltf::gltf::Gltf;
+use bevy_drape::export::{self, ExportRule};
+use common::*;
+use serde_json::{Value, json};
+
+fn read_bytes(bytes: &[u8]) -> Result<Option<export::ClothFile>, export::ExportError> {
+    export::read(&Gltf::from_slice_without_validation(bytes).unwrap())
+}
+
+/// The byte offset of an accessor's first element in the BIN chunk.
+fn offset_of(json: &Value, accessor: usize) -> usize {
+    let a = &json["accessors"][accessor];
+    let view = &json["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
+    view["byteOffset"].as_u64().unwrap_or(0) as usize + a["byteOffset"].as_u64().unwrap_or(0) as usize
+}
+
+/// A fixture with `edit` applied to its JSON and BIN chunk, given the accessor index of `path` in cloth `cloth`.
+fn broken(
+    name: &str,
+    cloth_index: usize,
+    path: &str,
+    edit: impl FnOnce(&mut Value, &mut Vec<u8>, usize),
+) -> Vec<u8> {
+    let bytes = std::fs::read(fixtures().join(name)).unwrap();
+    let (mut json, mut bin) = glb_parts(&bytes);
+    let mut node = &json["extensions"]["DARKINC_xpbd_cloth"]["cloths"][cloth_index];
+    for key in path.split('.') {
+        node = &node[key];
+    }
+    let accessor = node.as_u64().unwrap_or_else(|| panic!("{path} is not an accessor")) as usize;
+    edit(&mut json, &mut bin, accessor);
+    glb_join(&json, &bin)
+}
+
+fn refusal(bytes: &[u8]) -> (ExportRule, String) {
+    match read_bytes(bytes) {
+        Err(e) => (e.rule, e.to_string()),
+        Ok(_) => (ExportRule::Malformed, "READ WITHOUT REFUSAL".to_owned()),
+    }
+}
+
+fn put_f32(bin: &mut [u8], at: usize, value: f32) {
+    bin[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(bin: &mut [u8], at: usize, value: u32) {
+    bin[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+#[test]
+fn the_fixtures_read_as_golem_wrote_them() {
+    let cape = read_bytes(&std::fs::read(fixtures().join("cape.glb")).unwrap()).unwrap().unwrap();
+    assert_eq!(cape.cloths.len(), 1);
+    let c = &cape.cloths[0];
+    assert_eq!((c.name.as_str(), c.rig.rest.len(), c.triangles.len().min(1)), ("garment_0_cape", 204, 1));
+    assert_eq!(c.rig.gravity_mps2, [0.0, -5.3954997, 0.0]);
+    assert_eq!(c.rig.damping_per_s, 2.0);
+    assert!(c.settled.is_some() && c.backstop.is_some());
+    assert!(c.sim_rows.is_empty());
+    let both = read_bytes(&std::fs::read(fixtures().join("skirt_cape.glb")).unwrap()).unwrap().unwrap();
+    assert_eq!(both.cloths.iter().map(|c| c.rig.rest.len()).collect::<Vec<_>>(), [392, 204]);
+    assert_eq!(both.cloths[1].sim_rows.len(), 23, "the cape reads 23 rows of the skirt");
+    assert!(both.cloths[1].sim_rows.iter().all(|r| r.cloth == 0));
+}
+
+#[test]
+fn a_glb_without_the_extension_is_not_an_error() {
+    let bytes = tampered("cape.glb", |json| {
+        json["extensions"].as_object_mut().unwrap().remove("DARKINC_xpbd_cloth");
+    });
+    assert!(read_bytes(&bytes).unwrap().is_none());
+}
+
+#[test]
+fn every_file_level_rule_has_its_writers_name() {
+    let cases: Vec<(ExportRule, &str, Vec<u8>)> = vec![
+        (
+            ExportRule::UnknownSpecVersion,
+            "unknown_spec_version",
+            tampered("cape.glb", |j| j["extensions"]["DARKINC_xpbd_cloth"]["specVersion"] = json!("2.0")),
+        ),
+        (
+            ExportRule::SolverIsNotTheReferenceStep,
+            "solver_is_not_the_reference_step",
+            tampered("cape.glb", |j| {
+                j["extensions"]["DARKINC_xpbd_cloth"]["solver"]["substepHz"] = json!(240)
+            }),
+        ),
+        (
+            ExportRule::SolverIsNotTheReferenceStep,
+            "solver_is_not_the_reference_step",
+            tampered("cape.glb", |j| {
+                j["extensions"]["DARKINC_xpbd_cloth"]["solver"]["iterationsPerSubstep"] = json!(2)
+            }),
+        ),
+        (
+            ExportRule::ExtensionRequiredNotUsed,
+            "extension_required_not_used",
+            tampered("cape.glb", |j| j["extensionsRequired"] = json!(["DARKINC_xpbd_cloth"])),
+        ),
+        (
+            ExportRule::TooManyCloths,
+            "too_many_cloths",
+            tampered("cape.glb", |j| {
+                let first = cloth(j).clone();
+                j["extensions"]["DARKINC_xpbd_cloth"]["cloths"] = Value::Array(vec![first; 9]);
+            }),
+        ),
+        (
+            ExportRule::ClothNamesNoSkin,
+            "cloth_names_no_skin",
+            tampered("cape.glb", |j| cloth(j)["skin"] = json!(7)),
+        ),
+        (
+            ExportRule::GarmentMismatch,
+            "garment_does_not_match_cloth",
+            tampered("cape.glb", |j| cloth(j)["node"] = json!(0)),
+        ),
+        (
+            ExportRule::SkinningMatrixNotUnitScale,
+            "skinning_matrix_not_unit_scale",
+            tampered("cape.glb", |j| {
+                let joint = j["skins"][0]["joints"][3].as_u64().unwrap() as usize;
+                j["nodes"][joint]["scale"] = json!([1.02, 1.0, 1.0]);
+            }),
+        ),
+    ];
+    for (rule, name, bytes) in cases {
+        let (got, text) = refusal(&bytes);
+        assert_eq!(got, rule, "{text}");
+        assert_eq!(got.name(), name);
+    }
+}
+
+#[test]
+fn every_accessor_rule_has_its_writers_name() {
+    let rest = "particles.rest";
+    let cases: Vec<(ExportRule, Vec<u8>)> = vec![
+        (
+            ExportRule::MissingAccessor,
+            broken("cape.glb", 0, "constraints.distance.compliance", |j, _, _| {
+                cloth(j)["constraints"]["distance"].as_object_mut().unwrap().remove("compliance");
+            }),
+        ),
+        (
+            ExportRule::MissingAccessor,
+            broken("cape.glb", 0, "backstop.joints", |j, _, _| {
+                cloth(j)["backstop"].as_object_mut().unwrap().remove("joints");
+            }),
+        ),
+        (
+            ExportRule::MissingAccessor,
+            broken("cape.glb", 0, rest, |j, _, _| cloth(j)["particles"]["rest"] = json!(9999)),
+        ),
+        (
+            ExportRule::AccessorTypeMismatch,
+            broken("cape.glb", 0, "particles.inverseMass", |j, _, a| {
+                j["accessors"][a]["componentType"] = json!(5125)
+            }),
+        ),
+        (
+            ExportRule::AccessorTypeMismatch,
+            broken("cape.glb", 0, rest, |j, _, a| j["accessors"][a]["type"] = json!("VEC4")),
+        ),
+        (
+            ExportRule::AccessorIsSparseOrStrided,
+            broken("cape.glb", 0, rest, |j, _, a| {
+                let view = j["accessors"][a]["bufferView"].as_u64().unwrap() as usize;
+                j["bufferViews"][view]["byteStride"] = json!(12);
+            }),
+        ),
+        (
+            ExportRule::AccessorIsSparseOrStrided,
+            broken("cape.glb", 0, rest, |j, _, a| {
+                j["accessors"][a]["sparse"] = json!({"count": 1, "indices": {"bufferView": 0, "componentType": 5125}, "values": {"bufferView": 0}});
+            }),
+        ),
+        (
+            ExportRule::AccessorNotInTheGlbChunk,
+            broken("cape.glb", 0, rest, |j, _, _| j["buffers"][0]["uri"] = json!("elsewhere.bin")),
+        ),
+        (
+            ExportRule::AccessorNotInTheGlbChunk,
+            broken("cape.glb", 0, rest, |j, _, a| j["accessors"][a]["count"] = json!(1_000_000)),
+        ),
+        (
+            ExportRule::RowsDisagree,
+            broken("cape.glb", 0, "particles.inverseMass", |j, _, a| j["accessors"][a]["count"] = json!(203)),
+        ),
+        (
+            ExportRule::NonFinite,
+            broken("cape.glb", 0, rest, |j, bin, a| put_f32(bin, offset_of(j, a) + 8, f32::NAN)),
+        ),
+        (
+            ExportRule::NegativeInverseMass,
+            broken("cape.glb", 0, "particles.inverseMass", |j, bin, a| {
+                put_f32(bin, offset_of(j, a) + 4 * 50, -1.0)
+            }),
+        ),
+        (
+            ExportRule::NegativeRestLength,
+            broken("cape.glb", 0, "constraints.distance.restLength", |j, bin, a| {
+                put_f32(bin, offset_of(j, a) + 4 * 3, -0.1)
+            }),
+        ),
+        (
+            ExportRule::IndexOutsideItsArray,
+            broken("cape.glb", 0, "constraints.distance.pairs", |j, bin, a| {
+                put_u32(bin, offset_of(j, a) + 4, 9999)
+            }),
+        ),
+        (
+            ExportRule::IndexOutsideItsArray,
+            broken("cape.glb", 0, "binding.triangle", |j, bin, a| put_u32(bin, offset_of(j, a), 99_999)),
+        ),
+        (
+            ExportRule::JointOutsideSkin,
+            broken("cape.glb", 0, "particles.pinJoints", |j, bin, a| {
+                let at = offset_of(j, a);
+                bin[at..at + 2].copy_from_slice(&200u16.to_le_bytes());
+            }),
+        ),
+        (
+            ExportRule::ColourEndsInvalid,
+            broken("cape.glb", 0, "constraints.distance.colourEnds", |j, bin, a| {
+                put_u32(bin, offset_of(j, a), 0)
+            }),
+        ),
+        (
+            ExportRule::RowsNotOnePerFreeParticle,
+            broken("cape.glb", 0, "particles.inverseMass", |j, bin, a| {
+                put_f32(bin, offset_of(j, a) + 4 * 150, 0.0)
+            }),
+        ),
+        (
+            ExportRule::BackstopClothNotInner,
+            broken("skirt_cape.glb", 1, "backstop.sim.cloth", |j, bin, a| put_u32(bin, offset_of(j, a), 1)),
+        ),
+        (
+            ExportRule::IndexOutsideItsArray,
+            broken("skirt_cape.glb", 1, "backstop.sim.triangle", |j, bin, a| {
+                put_u32(bin, offset_of(j, a), 99_999)
+            }),
+        ),
+    ];
+    for (case, (rule, bytes)) in cases.into_iter().enumerate() {
+        let (got, text) = refusal(&bytes);
+        assert_eq!(got, rule, "case {case}: {text}");
+    }
+}
+
+/// Points accessor `a` at `rows` new rows (`row_bytes` each) at the end of the BIN chunk; `fill(row)` gives a
+/// row's bytes.
+fn grow(
+    json: &mut Value,
+    bin: &mut Vec<u8>,
+    a: usize,
+    rows: usize,
+    row_bytes: usize,
+    fill: impl Fn(usize) -> Vec<u8>,
+) {
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let at = bin.len();
+    for row in 0..rows {
+        let bytes = fill(row);
+        assert_eq!(bytes.len(), row_bytes);
+        bin.extend_from_slice(&bytes);
+    }
+    let views = json["bufferViews"].as_array_mut().unwrap();
+    views.push(json!({"buffer": 0, "byteOffset": at, "byteLength": rows * row_bytes}));
+    let view = views.len() - 1;
+    json["accessors"][a]["bufferView"] = json!(view);
+    json["accessors"][a]["byteOffset"] = json!(0);
+    json["accessors"][a]["count"] = json!(rows);
+    json["buffers"][0]["byteLength"] = json!(bin.len());
+}
+
+/// The accessor indices of the listed paths of the first cloth.
+fn accessors(json: &Value, paths: &[&str]) -> Vec<usize> {
+    paths
+        .iter()
+        .map(|path| {
+            let mut node = &json["extensions"]["DARKINC_xpbd_cloth"]["cloths"][0];
+            for key in path.split('.') {
+                node = &node[key];
+            }
+            node.as_u64().unwrap() as usize
+        })
+        .collect()
+}
+
+/// `rows` zero rows in each array: a group of arrays that agree with one another.
+fn zeros(json: &mut Value, bin: &mut Vec<u8>, group: &[(&str, usize)], rows: usize) {
+    for (path, row_bytes) in group {
+        let a = accessors(json, &[path])[0];
+        grow(json, bin, a, rows, *row_bytes, |_| vec![0; *row_bytes]);
+    }
+}
+
+#[test]
+fn the_size_limits_are_refused_by_name() {
+    let particles: [(&str, usize); 4] = [
+        ("particles.rest", 12),
+        ("particles.inverseMass", 4),
+        ("particles.pinJoints", 8),
+        ("particles.pinWeights", 16),
+    ];
+    let with = |edit: &dyn Fn(&mut Value, &mut Vec<u8>)| {
+        let bytes = std::fs::read(fixtures().join("cape.glb")).unwrap();
+        let (mut json, mut bin) = glb_parts(&bytes);
+        edit(&mut json, &mut bin);
+        glb_join(&json, &bin)
+    };
+    let cases: Vec<(ExportRule, Vec<u8>)> = vec![
+        (
+            ExportRule::TooManyParticles,
+            with(&|j, b| {
+                j["extensions"]["DARKINC_xpbd_cloth"]["cloths"][0]["particles"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("settled");
+                j["extensions"]["DARKINC_xpbd_cloth"]["cloths"][0]["particles"]["count"] = json!(2049);
+                zeros(j, b, &particles, 2049);
+            }),
+        ),
+        (
+            ExportRule::TooManyDistanceConstraints,
+            with(&|j, b| {
+                zeros(
+                    j,
+                    b,
+                    &[
+                        ("constraints.distance.pairs", 8),
+                        ("constraints.distance.restLength", 4),
+                        ("constraints.distance.compliance", 4),
+                    ],
+                    16385,
+                );
+            }),
+        ),
+        (
+            ExportRule::TooManyBendStencils,
+            with(&|j, b| {
+                zeros(
+                    j,
+                    b,
+                    &[
+                        ("constraints.bend.ids", 16),
+                        ("constraints.bend.weights", 16),
+                        ("constraints.bend.restResidual", 12),
+                        ("constraints.bend.compliance", 4),
+                    ],
+                    8193,
+                );
+            }),
+        ),
+        (
+            ExportRule::TooManyCapsules,
+            with(&|j, b| {
+                zeros(
+                    j,
+                    b,
+                    &[
+                        ("colliders.capsules.joint", 2),
+                        ("colliders.capsules.a", 12),
+                        ("colliders.capsules.b", 12),
+                        ("colliders.capsules.radius", 4),
+                    ],
+                    33,
+                );
+            }),
+        ),
+        (
+            // Three cloths of 2048 particles, 138 of them free as the tethers need: 6144 in all.
+            ExportRule::TooManyParticlesInCharacter,
+            with(&|j, b| {
+                j["extensions"]["DARKINC_xpbd_cloth"]["cloths"][0]["particles"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("settled");
+                j["extensions"]["DARKINC_xpbd_cloth"]["cloths"][0]["particles"]["count"] = json!(2048);
+                zeros(
+                    j,
+                    b,
+                    &[("particles.rest", 12), ("particles.pinJoints", 8), ("particles.pinWeights", 16)],
+                    2048,
+                );
+                let a = accessors(j, &["particles.inverseMass"])[0];
+                grow(j, b, a, 2048, 4, |row| {
+                    if row < 138 { 1.0_f32.to_le_bytes().to_vec() } else { 0.0_f32.to_le_bytes().to_vec() }
+                });
+                let first = cloth(j).clone();
+                j["extensions"]["DARKINC_xpbd_cloth"]["cloths"] = Value::Array(vec![first; 3]);
+            }),
+        ),
+    ];
+    for (case, (rule, bytes)) in cases.into_iter().enumerate() {
+        let (got, text) = refusal(&bytes);
+        assert_eq!(got, rule, "case {case}: {text}");
+    }
+}
+
+#[test]
+fn a_backstop_may_read_four_cloths_and_no_more() {
+    // [skirt x5, cape]: the cape's 23 rows read cloths 0..4, five distinct cloths below it.
+    let bytes = std::fs::read(fixtures().join("skirt_cape.glb")).unwrap();
+    let (mut json, mut bin) = glb_parts(&bytes);
+    let cloths = json["extensions"]["DARKINC_xpbd_cloth"]["cloths"].as_array().unwrap().clone();
+    let mut list = vec![cloths[0].clone(); 5];
+    list.push(cloths[1].clone());
+    let sim = list[5]["backstop"]["sim"]["cloth"].as_u64().unwrap() as usize;
+    json["extensions"]["DARKINC_xpbd_cloth"]["cloths"] = Value::Array(list);
+    let at = offset_of(&json, sim);
+    for row in 0..5 {
+        put_u32(&mut bin, at + 4 * row, row as u32);
+    }
+    let (rule, text) = refusal(&glb_join(&json, &bin));
+    assert_eq!(rule, ExportRule::TooManyLayersBelow, "{text}");
+}
+
+#[test]
+fn a_refusal_names_the_cloth_and_the_field() {
+    let bytes = broken("cape.glb", 0, "constraints.tether.maxLength", |j, _, a| {
+        j["accessors"][a]["type"] = json!("VEC3")
+    });
+    let (rule, text) = refusal(&bytes);
+    assert_eq!(rule, ExportRule::AccessorTypeMismatch);
+    assert!(text.contains("garment_0_cape") && text.contains("constraints.tether.maxLength"), "{text}");
+}
+
+#[test]
+fn every_rule_name_is_the_writers() {
+    // The strings of `cloth_export.py`'s `RULE_*` constants.
+    let writers = [
+        "too_many_particles",
+        "too_many_particles_in_character",
+        "too_many_distance_constraints",
+        "too_many_bend_stencils",
+        "too_many_capsules",
+        "too_many_cloths",
+        "too_many_layers_below",
+        "skinning_matrix_not_unit_scale",
+        "joint_outside_skin",
+        "index_outside_its_array",
+        "negative_rest_length",
+        "negative_inverse_mass",
+        "non_finite",
+        "missing_accessor",
+        "accessor_type_mismatch",
+        "accessor_not_in_the_glb_chunk",
+        "accessor_is_sparse_or_strided",
+        "unknown_spec_version",
+        "solver_is_not_the_reference_step",
+        "rows_disagree",
+        "rows_not_one_per_free_particle",
+        "colour_ends_invalid",
+        "backstop_cloth_not_inner",
+        "cloth_names_no_skin",
+        "extension_required_not_used",
+    ];
+    use ExportRule::*;
+    let ours = [
+        TooManyParticles,
+        TooManyParticlesInCharacter,
+        TooManyDistanceConstraints,
+        TooManyBendStencils,
+        TooManyCapsules,
+        TooManyCloths,
+        TooManyLayersBelow,
+        SkinningMatrixNotUnitScale,
+        JointOutsideSkin,
+        IndexOutsideItsArray,
+        NegativeRestLength,
+        NegativeInverseMass,
+        NonFinite,
+        MissingAccessor,
+        AccessorTypeMismatch,
+        AccessorNotInTheGlbChunk,
+        AccessorIsSparseOrStrided,
+        UnknownSpecVersion,
+        SolverIsNotTheReferenceStep,
+        RowsDisagree,
+        RowsNotOnePerFreeParticle,
+        ColourEndsInvalid,
+        BackstopClothNotInner,
+        ClothNamesNoSkin,
+        ExtensionRequiredNotUsed,
+    ];
+    assert_eq!(ours.map(ExportRule::name), writers);
+}

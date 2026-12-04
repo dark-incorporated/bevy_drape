@@ -1,0 +1,180 @@
+//! The runtime's cost per character at 60 Hz (plan section 8.3): milliseconds per frame on the fixtures' cloths.
+//!
+//! `cargo bench --bench runtime` (release profile). Two figures per fixture:
+//!
+//! * **stack**: the pose layer and the step for one frame (8 substeps, every cloth of the character, one thread),
+//!   with the skeleton swaying 5 cm at 1 Hz;
+//! * **frame**: one `App::update()` of a headless app that holds the character, with the plugin minus the same
+//!   app without it. That difference is everything the plugin adds to a frame: the world matrices of the skeleton
+//!   and the garments, the skinning matrices, the stack, the CPU skin of the vertices the cloth does not place, the
+//!   normals and tangents, and the write into the mesh asset. (It does not include the GPU upload of the mesh,
+//!   which a headless app has none of.)
+//!
+//! Each figure is the best of [`REPEATS`] runs of [`FRAMES`] frames after [`WARMUP_FRAMES`] warm-up frames, with the
+//! median beside it: the machine runs other jobs, and the best is the figure they touch least.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
+
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+use bevy::app::App;
+use bevy::asset::AssetPlugin;
+use bevy::ecs::prelude::{Entity, With};
+use bevy::gltf::gltf::Gltf;
+use bevy::image::{CompressedImageFormatSupport, CompressedImageFormats, ImagePlugin};
+use bevy::mesh::MeshPlugin;
+use bevy::prelude::{MinimalPlugins, Startup};
+use bevy::transform::TransformPlugin;
+use bevy::transform::components::Transform;
+use bevy::world_serialization::{WorldAssetRoot, WorldSerializationPlugin};
+use bevy_drape::skin::Skinning;
+use bevy_drape::{ClothPlugin, ClothRuntime, ClothStack, ClothTimestep, export};
+use common::*;
+use std::hint::black_box;
+use std::time::Instant;
+
+const WARMUP_FRAMES: usize = 60;
+const FRAMES: usize = 120;
+const REPEATS: usize = 9;
+/// Joints of the fixtures' skin.
+const JOINTS: usize = 22;
+/// The sway's amplitude in file units and its frequency.
+const SWAY: f32 = 0.05;
+const SWAY_HZ: f32 = 1.0;
+
+fn sway(frame: usize) -> f32 {
+    SWAY * (core::f32::consts::TAU * SWAY_HZ * frame as f32 / 60.0).sin()
+}
+
+/// Best and median of `REPEATS` runs, milliseconds per frame.
+fn measure(mut run: impl FnMut(usize)) -> (f64, f64) {
+    let mut frame = 0;
+    for _ in 0..WARMUP_FRAMES {
+        run(frame);
+        frame += 1;
+    }
+    let mut runs: Vec<f64> = (0..REPEATS)
+        .map(|_| {
+            let start = Instant::now();
+            for _ in 0..FRAMES {
+                run(frame);
+                frame += 1;
+            }
+            start.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64
+        })
+        .collect();
+    runs.sort_by(f64::total_cmp);
+    (runs[0], runs[REPEATS / 2])
+}
+
+fn file(name: &str) -> export::ClothFile {
+    let bytes = std::fs::read(fixtures().join(name)).unwrap();
+    export::read(&Gltf::from_slice_without_validation(&bytes).unwrap()).unwrap().unwrap()
+}
+
+fn stack_ms(cloths: Vec<export::FileCloth>) -> (f64, f64) {
+    let count = cloths.len();
+    let mut stack = ClothStack::new(cloths).unwrap();
+    let still: Skinning = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+    let mut mats = vec![[still; JOINTS]; count];
+    let joints = vec![JOINTS; count];
+    {
+        let r: Vec<&[Skinning]> = mats.iter().map(|m| m.as_slice()).collect();
+        stack.place(&r, &joints).unwrap();
+    }
+    measure(|frame| {
+        for m in mats.iter_mut() {
+            m.iter_mut().for_each(|j| j[0][3] = sway(frame));
+        }
+        let r: Vec<&[Skinning]> = mats.iter().map(|m| m.as_slice()).collect();
+        stack.step(&r, &joints, 8).unwrap();
+        black_box(&stack);
+    })
+}
+
+fn app(file: &str, plugin: bool) -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        TransformPlugin,
+        AssetPlugin { file_path: fixtures().to_string_lossy().into_owned(), ..Default::default() },
+        MeshPlugin,
+        ImagePlugin::default(),
+        bevy::gltf::GltfPlugin::default(),
+        WorldSerializationPlugin,
+    ))
+    .insert_resource(CompressedImageFormatSupport(CompressedImageFormats::NONE))
+    .insert_resource(ModelFile(file.to_owned()))
+    .insert_resource(Copies(1))
+    .add_systems(
+        Startup,
+        |mut commands: bevy::ecs::prelude::Commands,
+         assets: bevy::ecs::prelude::Res<bevy::asset::AssetServer>,
+         file: bevy::ecs::prelude::Res<ModelFile>| {
+            commands.spawn(WorldAssetRoot(
+                assets.load(bevy::gltf::GltfAssetLabel::Scene(0).from_asset(file.0.clone())),
+            ));
+        },
+    );
+    if plugin {
+        app.add_plugins(ClothPlugin { timestep: ClothTimestep::Fixed(STEP_S) });
+    }
+    app.finish();
+    app.cleanup();
+    app
+}
+
+fn frame_ms(file: &str, plugin: bool) -> (f64, f64) {
+    let mut app = app(file, plugin);
+    let loaded = update_until(&mut app, |app| {
+        if plugin {
+            runtimes(app) == 1
+        } else {
+            app.world_mut()
+                .query_filtered::<Entity, With<bevy::mesh::skinning::SkinnedMesh>>()
+                .iter(app.world())
+                .next()
+                .is_some()
+        }
+    });
+    assert!(loaded, "{file} never loaded");
+    let top =
+        app.world_mut().query_filtered::<Entity, With<WorldAssetRoot>>().iter(app.world()).next().unwrap();
+    let measured = measure(|frame| {
+        app.world_mut().get_mut::<Transform>(top).unwrap().translation.x = sway(frame);
+        app.update();
+    });
+    if plugin {
+        assert!(
+            app.world_mut().query::<&ClothRuntime>().iter(app.world()).next().unwrap().failure().is_none()
+        );
+    }
+    measured
+}
+
+fn main() {
+    println!("{:<34} {:>12} {:>12}", "per character, per 60 Hz frame", "best ms", "median ms");
+    let skirt_cape = file("skirt_cape.glb");
+    let cape = file("cape.glb");
+    let rows = [
+        ("stack: cape (204 particles)", stack_ms(cape.cloths.clone())),
+        ("stack: skirt (392)", stack_ms(skirt_cape.cloths[..1].to_vec())),
+        ("stack: skirt + cape (596)", stack_ms(skirt_cape.cloths.clone())),
+    ];
+    for (name, (best, median)) in rows {
+        println!("{name:<34} {best:>12.3} {median:>12.3}");
+    }
+    for (name, glb) in [("cape", "cape.glb"), ("skirt + cape", "skirt_cape.glb")] {
+        let (with_b, with_m) = frame_ms(glb, true);
+        let (base_b, base_m) = frame_ms(glb, false);
+        println!("{:<34} {:>12.3} {:>12.3}", format!("frame: {name}, plugin"), with_b, with_m);
+        println!("{:<34} {:>12.3} {:>12.3}", format!("frame: {name}, no plugin"), base_b, base_m);
+        println!(
+            "{:<34} {:>12.3} {:>12.3}",
+            format!("frame: {name}, plugin adds"),
+            with_b - base_b,
+            with_m - base_m
+        );
+    }
+}
