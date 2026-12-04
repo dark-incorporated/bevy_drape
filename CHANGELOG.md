@@ -11,6 +11,7 @@ All notable changes to this crate are recorded here. The format follows [Keep a 
 - **`ClothSim::step_substeps`:** any whole number of 1/480 s substeps; `step_frame` is `step_substeps` of eight.
 - **`Layer::pose`:** the body's pose at the end of the last window a cloth stepped (pin targets, backstop surface, capsule ends), for tests and tools.
 - **`examples/render.rs` (feature `render`) and `examples/render_compare.py`:** draws a dressed GLB on a GPU with the plugin on or off, at two poses of one animated joint, and judges the frames against limits fixed before the first run.
+- **`examples/dump.rs` and `examples/reference_compare.py`:** the plugin's particles over a motion, and golem's float64 reference over the same file and motion: they agree to 2e-5 file units after 120 frames, and both put two skirt particles up to 1.5 mm inside the body at the end of a 50 degree spine turn (the backstop planes' normals tilt under the twist).
 - **Tests and fixtures:** `tests/{export,skin,app,headless,refusal}.rs`, two GLBs written by golem's own worker under `tests/fixtures/` (provenance in its README), and `benches/runtime.rs`: milliseconds per 60 Hz frame per character.
 
 ### Changed

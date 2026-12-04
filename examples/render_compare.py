@@ -35,6 +35,7 @@ The limits, fixed before the first run (a run never moves them; a limit a run fa
      after reading those numbers, the limit is judged only where nothing is between the camera and the waist and the
      cloth is at rest: pose A, yaw 30 (UNMOVED_JUDGED). The other views' numbers are reported, not judged.)
 """
+
 import json
 import struct
 import sys
@@ -138,7 +139,10 @@ def main():
         row["iou"] = (mon & moff).sum() / max((mon | moff).sum(), 1)
         row["centroid_px"] = float(np.linalg.norm(centroid(mon) - centroid(moff)))
         row["centroid_frac"] = row["centroid_px"] / h
-        row["top_row_on"], row["top_row_off"] = int(np.nonzero(mon.any(axis=1))[0][0]), int(np.nonzero(moff.any(axis=1))[0][0])
+        row["top_row_on"], row["top_row_off"] = (
+            int(np.nonzero(mon.any(axis=1))[0][0]),
+            int(np.nonzero(moff.any(axis=1))[0][0]),
+        )
         # 3. the picture where nothing is a garment
         touched = [np.asarray(Image.open(frames / f"{t}_mask_{key}.png").convert("L")) > 0 for t in ("on", "off")]
         neither = ~shift_all(touched[0], 2) & ~shift_all(touched[1], 2)
@@ -151,11 +155,16 @@ def main():
         discs = Image.new("L", (w, h), 0)
         draw = ImageDraw.Draw(discs)
         for name, (_, skin) in parts.items():
-            px = proj["garments"][name if name in proj["garments"] else f"{name}.{name}"]  # Bevy names a primitive node.mesh
+            px = proj["garments"][
+                name if name in proj["garments"] else f"{name}.{name}"
+            ]  # Bevy names a primitive node.mesh
             for v in np.nonzero(skin)[0]:
                 if px[v] is not None:
                     x, y = px[v]
-                    draw.ellipse((x - UNMOVED_RADIUS_PX, y - UNMOVED_RADIUS_PX, x + UNMOVED_RADIUS_PX, y + UNMOVED_RADIUS_PX), fill=255)
+                    draw.ellipse(
+                        (x - UNMOVED_RADIUS_PX, y - UNMOVED_RADIUS_PX, x + UNMOVED_RADIUS_PX, y + UNMOVED_RADIUS_PX),
+                        fill=255,
+                    )
         keep = (np.asarray(discs) > 0) & mon & moff
         row["unmoved_pixels"] = int(keep.sum())
         d = np.abs(load(frames, "on_plain", pose, yaw) - load(frames, "off_plain", pose, yaw))[keep]
@@ -179,7 +188,11 @@ def main():
         row["checks"] = {k: bool(v) for k, v in checks.items()}
         ok &= all(row["checks"].values())
         report.append(row)
-        print(json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in row.items()}, default=lambda o: o.item()))
+        print(
+            json.dumps(
+                {k: (round(v, 4) if isinstance(v, float) else v) for k, v in row.items()}, default=lambda o: o.item()
+            )
+        )
     (frames / "metrics.json").write_text(json.dumps(report, indent=1, default=lambda o: o.item()))
     print("ALL LIMITS MET" if ok else "A LIMIT FAILED")
     sys.exit(0 if ok else 1)

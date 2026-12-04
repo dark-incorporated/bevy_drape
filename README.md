@@ -205,6 +205,26 @@ cargo run --release --features render --example render -- glb=skirt_cape_with_bo
 python3 examples/render_compare.py frames skirt_cape_with_body.glb
 ```
 
+### Against the reference, over the same motion
+
+The render showed a few millimetres of skin through the skirt at the right hip in the turned front view, with the plugin
+on and not with it off. `examples/dump.rs` (headless, no GPU, no feature) runs the plugin over the same motion (31 frames at
+rest, then the spine turned 50 degrees about Y over 120 frames, a fixed 1/60 s) and writes every frame's particles;
+`examples/reference_compare.py` runs golem's float64 solver (`golem_blender.dressing.xpbd`) over the file's own arrays
+(read back by `golem_mcp.cloth_export.read_cloths`) with the same skinning matrices, and compares:
+
+| | |
+|---|---|
+| Particle deviation, `bevy_drape` (f32) against the reference (f64), all 596 particles | frame 120: max 2.2e-5, p99 1.0e-5; worst over the 121 frames 3.5e-5 (limit, fixed first: 5e-4) |
+| Skirt particles more than 1 mm inside the body mesh at frame 120 | 2 of 392 in both; deepest 1.5 mm; the same particles, to every digit printed |
+| Skirt render vertices / triangles through | 4 of 3393 (deepest 2.9 mm) / 14 of 6460 triangles by their surface (3.2 mm), in both |
+| The skinned garment with no cloth | no vertex through (0.9 mm clear) |
+
+So the port is faithful and the penetration is the cloth model's, not the port's: each backstop half-space keeps its
+surface point 4.4 mm outside the body, but its normal is a linear blend of the joints' rotations of the rest normal, and
+under a 50 degree twist of the spine it tilts (the cosine with the body's normal is 0.98 at the first percentile at rest, 0.81 after the turn, and 0.71 at the deepest row), so a particle that sits on
+its plane can be inside the body. Units are the file's; the fixture's figure is the dressing's metres times 0.55.
+
 `cargo test --doc` runs the doctests, which nextest does not. `tests/fixtures/README.md` says where the two GLBs came from.
 
 ## Licence
