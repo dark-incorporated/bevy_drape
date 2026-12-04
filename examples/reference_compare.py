@@ -22,6 +22,7 @@ report is the cloth model's, not the port's.
 """
 
 import json
+import os
 import struct
 import sys
 from pathlib import Path
@@ -30,6 +31,7 @@ import numpy as np
 from golem_blender.dressing.xpbd.rig import ClothRig
 from golem_blender.dressing.xpbd.stack import ClothStack
 from golem_blender.dressing.xpbd.step import ClothState
+from golem_blender.dressing.xpbd.surface import nearest_triangles
 from golem_mcp.cloth_export import read_cloths
 
 F32_TOL = 5.0e-4
@@ -132,6 +134,11 @@ def rig_of(index, cloth, solver, joint_count):
         return np.zeros(shape, dtype=np.float64 if kind == "f" else np.int64)
 
     n = len(a["particles.rest"])
+    # The file holds the skin surface once; a cloth that reads it reads the first `surface_triangles` of its triangles.
+    surface = solver.surface.arrays if len(a.get("backstop.skin.row", ())) else {}
+    reads = cloth.surface_triangles
+    # The vertices the first `reads` triangles use are the first of the surface's: a cloth's rig holds only those.
+    cut = int(surface["triangles"][:reads].max()) + 1 if surface else 0
     return ClothRig(
         name=cloth.name,
         joint_count=joint_count,
@@ -157,12 +164,13 @@ def rig_of(index, cloth, solver, joint_count):
         backstop_particle=get("backstop.particle", (0,), "i"),
         backstop_offset_m=get("backstop.offset", (0,)),
         backstop_skin_row=get("backstop.skin.row", (0,), "i"),
-        backstop_skin_corner=get("backstop.skin.corner", (0, 3), "i"),
-        backstop_skin_weights=get("backstop.skin.share", (0, 3)),
         backstop_skin_standoff_m=get("backstop.skin.standoff", (0,)),
-        backstop_surface_position=get("backstop.surface.position", (0, 3)),
-        backstop_surface_joints=get("backstop.surface.joints", (0, 4), "i"),
-        backstop_surface_weights=get("backstop.surface.weights", (0, 4)),
+        backstop_surface_position=surface["position"][:cut].astype(np.float64) if surface else np.zeros((0, 3)),
+        backstop_surface_joints=surface["joints"][:cut].astype(np.int64) if surface else np.zeros((0, 4), dtype=np.int64),
+        backstop_surface_weights=surface["weights"][:cut].astype(np.float64) if surface else np.zeros((0, 4)),
+        backstop_surface_triangle=surface["triangles"].astype(np.int64)[:reads]
+        if surface
+        else np.zeros((0, 3), dtype=np.int64),
         backstop_sim_row=get("backstop.sim.row", (0,), "i"),
         backstop_sim_cloth=get("backstop.sim.cloth", (0,), "i"),
         backstop_sim_triangle=get("backstop.sim.triangle", (0,), "i"),
@@ -249,8 +257,9 @@ def main():
     records = json.loads(Path(dump_path).read_text())
     bevy = [np.concatenate([np.asarray(x, dtype=np.float64) for x in r["x"]]) for r in records]
     angles = [r["angle_deg"] for r in records]
-    axis = [0.0, 1.0, 0.0]
-    name = "mixamorig:Spine"
+    # The joint the dump turned: BONE and AXIS (x, y or z) in the environment, as dump.rs was given.
+    name = os.environ.get("BONE", "mixamorig:Spine")
+    axis = {"x": [1.0, 0.0, 0.0], "y": [0.0, 1.0, 0.0], "z": [0.0, 0.0, 1.0]}[os.environ.get("AXIS", "y")]
 
     def transforms(angle):
         m = skeleton.skinning(skeleton.turn(name, axis, angle) if angle else {})
@@ -267,8 +276,29 @@ def main():
     previous = pose
     report = {"rest_frames": rest_frames, "frames": []}
     reference = [state.x[0].copy()]
+
+    def picks(pose, x):
+        """The triangle each skin row picks from the particles `x` (one array per cloth), at `pose`'s surface."""
+        out = []
+        for ci, rig in enumerate(rigs):
+            if len(rig.backstop_skin_row):
+                p = x[cut[ci] : cut[ci + 1]][rig.backstop_particle[rig.backstop_skin_row]]
+                out.append(nearest_triangles(stack._index[ci], pose.backstop_surface, p[None])[0][0])
+        return out
+
+    faces = picks(pose, reference[0])
+    switches = []
+    jumps = []
     for k in range(1, len(records)):
         pose = stack.pose(transforms(angles[k]))
+        now = picks(pose, reference[-1])
+        switches.append(sum(int((a != b).sum()) for a, b in zip(now, faces, strict=True)))
+        # A jump is a switch to a triangle that shares no vertex with the one before: another part of the surface.
+        for rig, a, b in zip((r for r in rigs if len(r.backstop_skin_row)), now, faces, strict=True):
+            t = rig.backstop_surface_triangle
+            shares = (t[a][:, :, None] == t[b][:, None, :]).any(axis=(1, 2))
+            jumps.append(int(((a != b) & ~shares).sum()))
+        faces = now
         state = stack.step_frame(state, previous, pose)
         previous = pose
         reference.append(state.x[0].copy())
@@ -277,6 +307,13 @@ def main():
         report["frames"].append(
             {"frame": k, "max": float(d.max()), "p99": float(np.percentile(d, 99)), "mean": float(d.mean())}
         )
+    report["pick_switches"] = switches
+    report["pick_jumps"] = jumps
+    print(
+        f"pick switches (rows whose nearest triangle changed from the frame before): {sum(switches)} in total, "
+        f"{sum(1 for s in switches if s)} of {len(switches)} frames, at most {max(switches)} in one; "
+        f"{sum(jumps)} of them to a triangle that shares no vertex with the one before"
+    )
     worst = max(report["frames"], key=lambda f: f["max"])
     last = report["frames"][-1]
     print(f"rest frames {rest_frames}; animation frames {len(records) - 1}; particles {len(reference[0])}")
@@ -305,8 +342,6 @@ def main():
     if flipped:
         body_tri = body_tri[:, ::-1]
     print(f"body mesh {len(body_p)} vertices, {len(body_i)} triangles")
-
-    import os
 
     names = [n for n in (document["nodes"][j].get("name") for j in skeleton.joints)]
     out = {"deviation": report, "penetration": {}}

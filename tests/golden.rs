@@ -1,10 +1,12 @@
 //! Replays the golden files written by `scripts/write_cloth_golden.py` in `Ladvien/golem_mcp`: the reference step
 //! in Python (64-bit) against this crate's step, in 64-bit (bit for bit) and in 32-bit (within a tolerance).
 //!
-//! The files are copies of `blender/tests/pure/data/cloth_golden/*.json` at `Ladvien/golem_mcp` commit
-//! `dc2b703` (PR A of issue #84, whose `README.md` there is the format's specification). The test
-//! `the_golden_files_are_the_bytes_the_reference_wrote` pins each copy to the sha256 that PR A printed and
-//! tested, so a copy that drifts from its source fails by name.
+//! The files are copies of `tests/data/cloth_golden/*.json` at `Ladvien/golem_mcp`, branch `feat/backstop-repick`
+//! (issue #145), whose `README.md` there is the format's specification. The test
+//! `the_golden_files_are_the_bytes_the_reference_wrote` pins each copy to the sha256 the writer printed and the
+//! reference's own test holds, so a copy that drifts from its source fails by name. A frame runs from the file's
+//! `start_poses[f]` to its `end_poses[f]`: a skin row's plane is picked every frame from the particles, so the
+//! start of a frame is not the end of the last (`tests/pick.rs` replays the pick itself).
 //!
 //! # `f64`: 0.0
 //!
@@ -50,12 +52,11 @@ use bevy_drape::{ClothSim, FrameReport, Pose, Rig, RigArrays, SUBSTEP_S, SUBSTEP
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// The files' names and the sha256 `scripts/write_cloth_golden.py` printed for them (golem_mcp's backstop-triangles PR, #137; the
-/// first two differ from PR A's only in the rig's backstop arrays, the third by round-off, 1.7e-14 m).
+/// The files' names and the sha256 `scripts/write_cloth_golden.py` printed for them (golem_mcp issue #145).
 const GOLDENS: [(&str, &str); 3] = [
-    ("hanging_swing", "8bf86d139502593ec8dc0d1a4e05586d629b31b4e7351e55602fae2172ff72c8"),
-    ("capsule_push", "0f367215aec72633dfbd3d296b68c560f09158cba28401356d3c709c4a38faa5"),
-    ("tether_max_distance_backstop", "aae0a00f2283cbd2c2f9aadd62176cb1fa4c9734164d508ec873639895ac848e"),
+    ("hanging_swing", "55f5d8ca71fcbdc66b64b72c57dba5ee2aef26ca0b25c3722c69bc17a9985bf7"),
+    ("capsule_push", "778b34b12b7951f5a31b9c950c5b7c8144ac83f350ec8549ca40e2d582c349c2"),
+    ("tether_max_distance_backstop", "d920d95e35b9b832fc4a7c493e46e08bc44bb2d42d7315427c2629fde78a8fff"),
 ];
 
 /// The most a particle's position may differ from the reference in the last [`SETTLED_FRAMES`] frames, in metres.
@@ -114,8 +115,9 @@ fn int_rows<const W: usize>(v: &Value) -> Vec<[u32; W]> {
 
 struct Golden {
     rig: Rig<f64>,
-    /// The pose at each of the frames + 1 instants.
-    poses: Vec<Pose<f64>>,
+    /// The pose at the start of each frame, and at its end.
+    starts: Vec<Pose<f64>>,
+    ends: Vec<Pose<f64>>,
     initial: State<f64>,
     expected_x: Vec<Vec<[f64; 3]>>,
     expected_v_final: Vec<[f64; 3]>,
@@ -124,7 +126,7 @@ struct Golden {
 fn load(name: &str) -> Golden {
     let text = std::fs::read_to_string(path(name)).unwrap();
     let doc: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(doc["format"], "cloth-golden-1");
+    assert_eq!(doc["format"], "cloth-golden-2");
     assert_eq!(doc["case"], name);
     let constants = &doc["constants"];
     assert_eq!(constants["substeps_per_frame"].as_u64(), Some(SUBSTEPS_PER_FRAME as u64));
@@ -159,45 +161,50 @@ fn load(name: &str) -> Golden {
     })
     .unwrap();
 
-    // `poses.*` are (instants, rows, 3): cut one array into the instants' rows.
-    let per_instant = |key: &str, rows_per_instant: usize| -> Vec<Vec<[f64; 3]>> {
-        let all: Vec<[f64; 3]> = rows(&doc["poses"][key]);
-        if rows_per_instant == 0 {
-            return vec![Vec::new(); shape(&doc["poses"][key])[0]];
+    // `start_poses.*` and `end_poses.*` are (frames, rows, 3): cut one array into the frames' rows.
+    let poses_of = |which: &str| -> Vec<Pose<f64>> {
+        let per_frame = |key: &str, rows_per_frame: usize| -> Vec<Vec<[f64; 3]>> {
+            let all: Vec<[f64; 3]> = rows(&doc[which][key]);
+            if rows_per_frame == 0 {
+                return vec![Vec::new(); shape(&doc[which][key])[0]];
+            }
+            all.chunks(rows_per_frame).map(<[_]>::to_vec).collect()
+        };
+        let a = rig.arrays();
+        let (target, bp, bn) = (
+            per_frame("target", a.rest.len()),
+            per_frame("backstop_position", a.backstop_particle.len()),
+            per_frame("backstop_normal", a.backstop_particle.len()),
+        );
+        let (ca, cb, sc) = (
+            per_frame("capsule_a", a.capsule_radius_m.len()),
+            per_frame("capsule_b", a.capsule_radius_m.len()),
+            per_frame("sphere_centre", a.sphere_radius_m.len()),
+        );
+        let poses = (0..target.len())
+            .map(|f| Pose {
+                target: target[f].clone(),
+                backstop_position: bp[f].clone(),
+                backstop_normal: bn[f].clone(),
+                capsule_a: ca[f].clone(),
+                capsule_b: cb[f].clone(),
+                sphere_centre: sc[f].clone(),
+            })
+            .collect::<Vec<_>>();
+        for pose in &poses {
+            pose.fits(&rig).unwrap();
         }
-        all.chunks(rows_per_instant).map(<[_]>::to_vec).collect()
+        poses
     };
+    let (starts, ends) = (poses_of("start_poses"), poses_of("end_poses"));
     let a = rig.arrays();
-    let (target, bp, bn) = (
-        per_instant("target", a.rest.len()),
-        per_instant("backstop_position", a.backstop_particle.len()),
-        per_instant("backstop_normal", a.backstop_particle.len()),
-    );
-    let (ca, cb, sc) = (
-        per_instant("capsule_a", a.capsule_radius_m.len()),
-        per_instant("capsule_b", a.capsule_radius_m.len()),
-        per_instant("sphere_centre", a.sphere_radius_m.len()),
-    );
-    let poses = (0..target.len())
-        .map(|f| Pose {
-            target: target[f].clone(),
-            backstop_position: bp[f].clone(),
-            backstop_normal: bn[f].clone(),
-            capsule_a: ca[f].clone(),
-            capsule_b: cb[f].clone(),
-            sphere_centre: sc[f].clone(),
-        })
-        .collect::<Vec<_>>();
-    for pose in &poses {
-        pose.fits(&rig).unwrap();
-    }
 
     let initial = State { x: rows(&doc["initial"]["x"]), v: rows(&doc["initial"]["v"]) };
     let frames = shape(&doc["expected"]["x"])[0];
-    assert_eq!(poses.len(), frames + 1);
+    assert_eq!((starts.len(), ends.len()), (frames, frames));
     let n = a.rest.len();
     let expected_x = rows::<3>(&doc["expected"]["x"]).chunks(n).map(<[_]>::to_vec).collect();
-    Golden { rig, poses, initial, expected_x, expected_v_final: rows(&doc["expected"]["v_final"]) }
+    Golden { rig, starts, ends, initial, expected_x, expected_v_final: rows(&doc["expected"]["v_final"]) }
 }
 
 fn pushed(r: &FrameReport) -> (Vec<bool>, Vec<bool>, [bool; 3]) {
@@ -227,7 +234,7 @@ fn f64_replays_every_golden_bit_for_bit() {
         let mut state = g.initial.clone();
         let frames = g.expected_x.len();
         for f in 0..frames {
-            sim.step_frame(&mut state, &g.poses[f], &g.poses[f + 1]).unwrap();
+            sim.step_frame(&mut state, &g.starts[f], &g.ends[f]).unwrap();
             for (i, (got, want)) in state.x.iter().zip(&g.expected_x[f]).enumerate() {
                 for k in 0..3 {
                     assert_eq!(
@@ -263,7 +270,8 @@ fn f32_stays_within_its_tolerance_in_the_early_and_settled_windows_and_the_same_
         let mut sim64 = ClothSim::new(g.rig.clone());
         let mut state64 = g.initial.clone();
         let mut sim32 = ClothSim::new(g.rig.cast::<f32>().unwrap());
-        let poses32: Vec<Pose<f32>> = g.poses.iter().map(Pose::cast).collect();
+        let starts32: Vec<Pose<f32>> = g.starts.iter().map(Pose::cast).collect();
+        let ends32: Vec<Pose<f32>> = g.ends.iter().map(Pose::cast).collect();
         let mut state32 = State {
             x: g.initial.x.iter().map(|r| r.map(|c| c as f32)).collect::<Vec<_>>(),
             v: g.initial.v.iter().map(|r| r.map(|c| c as f32)).collect::<Vec<_>>(),
@@ -273,8 +281,8 @@ fn f32_stays_within_its_tolerance_in_the_early_and_settled_windows_and_the_same_
         let mut worst_frame = 0;
         let mut counts = (0u64, 0u64);
         for f in 0..frames {
-            let r64 = sim64.step_frame(&mut state64, &g.poses[f], &g.poses[f + 1]).unwrap().clone();
-            let r32 = sim32.step_frame(&mut state32, &poses32[f], &poses32[f + 1]).unwrap().clone();
+            let r64 = sim64.step_frame(&mut state64, &g.starts[f], &g.ends[f]).unwrap().clone();
+            let r32 = sim32.step_frame(&mut state32, &starts32[f], &ends32[f]).unwrap().clone();
             let deviation = state32
                 .x
                 .iter()
@@ -332,7 +340,7 @@ fn every_golden_exercises_the_features_it_claims() {
             ..FrameReport::default()
         };
         for f in 0..g.expected_x.len() {
-            let r = sim.step_frame(&mut state, &g.poses[f], &g.poses[f + 1]).unwrap();
+            let r = sim.step_frame(&mut state, &g.starts[f], &g.ends[f]).unwrap();
             total.tether_pulls += r.tether_pulls;
             total.max_distance_pulls += r.max_distance_pulls;
             total.backstop_pushes += r.backstop_pushes;

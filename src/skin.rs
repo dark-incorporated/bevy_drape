@@ -1,21 +1,21 @@
 //! The pose layer: the skinning matrices of a frame in, the step's [`Pose`] out.
 //!
 //! This is `golem_blender.dressing.xpbd.pose.pose_layer` in `f32`. The body's pose does everything to a cloth
-//! here and nothing inside the step: it skins the pinned particles' targets, poses the triangles the backstop rows
+//! here and nothing inside the step: it skins the pinned particles' targets, poses the skin surface the backstop rows
 //! read and moves the colliders. Each sum is written out component by component, left to right, in slot order, as the
 //! reference writes it (no `dot`, no matrix type, no fused multiply-add), so the value is the same on every CPU.
 //!
 //! A skinning matrix maps the body's rest model space to the posed one: a point `p` goes to `R p + t`. In a
 //! game it is a joint's world matrix times its inverse bind matrix.
 
-use crate::export::{CapsuleSkin, FileCloth, SphereSkin};
-use crate::pose::{Pose, triangle_plane};
+use crate::export::{CapsuleSkin, FileCloth, SkinSurface, SphereSkin};
+use crate::pose::Pose;
 use core::fmt;
 
 /// A skinning matrix, row-major `[R | t]`: three rows of four.
 pub type Skinning = [[f32; 4]; 3];
 
-/// A pose the layer cannot make: the matrices do not fit the cloth's skin, or a backstop triangle has no area.
+/// A pose the layer cannot make: a skinning matrix holds a NaN or an infinity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkinError {
     /// The cloth.
@@ -62,16 +62,15 @@ pub fn blend(
 }
 
 /// The step's inputs for the skinning matrices `mats` of the cloth's skin, written into `out` (which fits the
-/// cloth's rig). `rest` is the rig's rest positions.
+/// cloth's rig): the pinned particles' targets and the colliders. `rest` is the rig's rest positions.
 ///
-/// A backstop row on the skin reads the triangle its three posed vertices make (`pose::triangle_plane`): the
-/// vertices are skinned once each into `surface`, a scratch the caller keeps between frames so that nothing is
-/// allocated after the first. The rows that read a cloth below are left as they are.
+/// The backstop rows are not set here: a row on the skin reads the nearest triangle of the skin surface to its
+/// particle, which depends on where the particle is ([`pose_surface`] poses the surface; `ClothStack` picks), and a
+/// row that reads a cloth below reads that cloth. Both are the stack's.
 pub fn pose_layer(
     cloth: &FileCloth,
     rest: &[[f32; 3]],
     mats: &[Skinning],
-    surface: &mut Vec<[f32; 3]>,
     out: &mut Pose<f32>,
 ) -> Result<(), SkinError> {
     let fail = |detail: String| SkinError { cloth: cloth.name.clone(), detail };
@@ -83,28 +82,27 @@ pub fn pose_layer(
     for (i, p) in rest.iter().enumerate() {
         out.target[i] = blend(mats, cloth.pin_joints[i], cloth.pin_weights[i], *p, true);
     }
-    if let Some(b) = &cloth.backstop {
-        surface.clear();
-        surface.extend(
-            (0..b.position.len()).map(|v| blend(mats, b.joints[v], b.weights[v], b.position[v], true)),
-        );
-        for (k, &row) in b.rows.iter().enumerate() {
-            let [a, bb, c] = b.corner[k].map(|v| surface[v as usize]);
-            let Some((point, normal)) = triangle_plane(a, bb, c, b.share[k], b.standoff[k]) else {
-                return Err(fail(format!(
-                    "backstop row {row} lies on a triangle that has collapsed to zero area"
-                )));
-            };
-            out.backstop_position[row as usize] = point;
-            out.backstop_normal[row as usize] = normal;
-        }
-    }
     for (i, CapsuleSkin { joint, a, b }) in cloth.capsules.iter().enumerate() {
         out.capsule_a[i] = apply(&mats[*joint as usize], *a, true);
         out.capsule_b[i] = apply(&mats[*joint as usize], *b, true);
     }
     for (i, SphereSkin { joint, centre }) in cloth.spheres.iter().enumerate() {
         out.sphere_centre[i] = apply(&mats[*joint as usize], *centre, true);
+    }
+    Ok(())
+}
+
+/// The skin surface posed by the skinning matrices `mats` of its skin: `out[v]` is vertex `v` carried by its joints,
+/// summed in slot order as for a particle. `out` has the surface's vertex count.
+pub fn pose_surface(surface: &SkinSurface, mats: &[Skinning], out: &mut [[f32; 3]]) -> Result<(), SkinError> {
+    if !mats.iter().flatten().flatten().all(|v| v.is_finite()) {
+        return Err(SkinError {
+            cloth: "surface".to_owned(),
+            detail: "a skinning matrix holds a NaN or an infinity".to_owned(),
+        });
+    }
+    for (v, o) in out.iter_mut().enumerate() {
+        *o = blend(mats, surface.joints[v], surface.weights[v], surface.position[v], true);
     }
     Ok(())
 }

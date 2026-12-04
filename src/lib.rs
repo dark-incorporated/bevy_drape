@@ -63,6 +63,7 @@ mod runtime;
 pub mod skin;
 pub mod stack;
 mod step;
+pub mod surface;
 
 pub use gltf::{ClothFault, ClothFaults, ClothGltfHandler};
 pub use pose::{Pose, PoseError};

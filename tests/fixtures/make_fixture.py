@@ -22,7 +22,7 @@ from test_dressing import write_body_glb
 glb = out / "body.glb"
 fixture = write_body_glb(glb)
 height = float(fixture["vertices"][:, 2].max())
-OUTFITS = {"cape": ["cape"], "skirt_cape": ["skirt", "cape"]}
+OUTFITS = {"cape": ["cape"], "skirt_cape": ["skirt", "cape"], "traveller": ["top", "jacket", "cape"]}
 for name, families in OUTFITS.items():
     layers = [{"family": f, "style": {}, "material": "cotton", "colour": None} for f in families]
     job = {"character": str(glb), "name": "body", "height_m": height, "out": str(out / f"{name}.glb"),

@@ -8,7 +8,8 @@ It does three things and nothing else:
    runtime never reads it and it is more than half the file;
 2. drops every accessor and buffer view that nothing reaches, and renumbers the rest, in the glTF's own arrays
    and in the `DARKINC_xpbd_cloth` extension's accessor indices (every integer of the extension is an accessor
-   index except `node`, `layer`, `skin` and `particles.count`);
+   index except `node`, `layer`, `skin`, `particles.count` and `backstop.skin.surfaceTriangles`, and the root
+   `surface` block's `skin` and constants);
 3. drops the empty `children` lists that golem's test body writes (they are a validator error of that body, not
    of the export).
 
@@ -20,7 +21,8 @@ import struct
 import sys
 
 EXT = "DARKINC_xpbd_cloth"
-KEEP = {("node",), ("layer",), ("skin",), ("particles", "count"), ("name",)}
+KEEP = {("node",), ("layer",), ("skin",), ("particles", "count"), ("name",), ("backstop", "skin", "surfaceTriangles")}
+SURFACE_KEEP = {("skin",), ("pickQuantum",), ("vertexNormalAreaMin",)}
 
 
 def read(path):
@@ -60,6 +62,8 @@ def main(src, dst):
             used.add(prim["indices"])
     for skin in doc["skins"]:
         used.add(skin["inverseBindMatrices"])
+    surface = doc["extensions"][EXT].get("surface", {})
+    walk(surface, (), lambda p, v: used.add(v) if p not in SURFACE_KEEP else v)
     for cloth in doc["extensions"][EXT]["cloths"]:
         walk(
             {k: v for k, v in cloth.items() if k not in ("name",)},
@@ -100,6 +104,7 @@ def main(src, dst):
             prim["indices"] = new_acc[prim["indices"]]
     for skin in doc["skins"]:
         skin["inverseBindMatrices"] = new_acc[skin["inverseBindMatrices"]]
+    surface.update(walk(surface, (), lambda p, v: new_acc[v] if p not in SURFACE_KEEP else v))
     for cloth in doc["extensions"][EXT]["cloths"]:
         renumbered = walk(cloth, (), lambda p, v: new_acc[v] if p not in KEEP else v)
         cloth.clear()
