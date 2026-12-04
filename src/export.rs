@@ -22,7 +22,7 @@ use core::fmt;
 /// The extension's name.
 pub const EXTENSION: &str = "DARKINC_xpbd_cloth";
 /// The only `specVersion` this reads.
-pub const SPEC_VERSION: &str = "2.0";
+pub const SPEC_VERSION: &str = "3.0";
 /// Substeps a second the file's step runs at: 8 substeps of 1/480 s a 60 Hz frame.
 pub const SUBSTEP_HZ: u64 = 480;
 /// Substeps in a frame the file names.
@@ -44,6 +44,10 @@ pub const MAX_BEND_STENCILS_PER_CLOTH: usize = 8192;
 pub const MAX_CAPSULES_PER_CLOTH: usize = 32;
 /// Most cloths in a file.
 pub const MAX_CLOTHS_PER_FILE: usize = 8;
+/// Most vertices in the skin surface the backstop rows read.
+pub const MAX_SURFACE_VERTICES: usize = 131_072;
+/// Most triangles in the skin surface.
+pub const MAX_SURFACE_TRIANGLES: usize = 262_144;
 /// Most distinct cloths one cloth's backstop reads.
 pub const MAX_LAYERS_BELOW_CLOTH: usize = 4;
 /// A skinning matrix (a joint's world matrix times its inverse bind matrix) has unit scale within this: each of
@@ -106,6 +110,20 @@ pub enum ExportRule {
     ClothNamesNoSkin,
     /// An extension in `extensionsRequired`.
     ExtensionRequiredNotUsed,
+    /// Backstop skin rows with no skin surface in the file.
+    SurfaceMissing,
+    /// A cloth that reads the skin surface and is on another skin than it.
+    SurfaceSkinDiffers,
+    /// A skin surface that no cloth reads.
+    SurfaceNotReadByAnyCloth,
+    /// A skin surface with more vertices or triangles than a loader holds.
+    SurfaceTooBig,
+    /// A negative standoff.
+    NegativeStandoff,
+    /// A pick quantum or vertex normal limit that is not a positive number.
+    SurfaceConstantInvalid,
+    /// A cloth that reads no triangle of the skin surface, or more than it has.
+    SurfaceTrianglesInvalid,
     /// The extension's JSON is not the shape the spec gives it. (This reader's own rule.)
     Malformed,
     /// A cloth's node is not a single-primitive mesh skinned by the cloth's skin, or the binding does not have a
@@ -144,6 +162,13 @@ impl ExportRule {
             Self::BackstopRowsNotPartitioned => "backstop_rows_not_partitioned",
             Self::ClothNamesNoSkin => "cloth_names_no_skin",
             Self::ExtensionRequiredNotUsed => "extension_required_not_used",
+            Self::SurfaceMissing => "backstop_surface_missing",
+            Self::SurfaceSkinDiffers => "surface_skin_differs",
+            Self::SurfaceNotReadByAnyCloth => "surface_not_read_by_any_cloth",
+            Self::SurfaceTooBig => "surface_too_big",
+            Self::NegativeStandoff => "negative_standoff",
+            Self::SurfaceConstantInvalid => "surface_constant_invalid",
+            Self::SurfaceTrianglesInvalid => "surface_triangles_invalid",
             Self::Malformed => "malformed_extension",
             Self::GarmentMismatch => "garment_does_not_match_cloth",
         }
@@ -183,26 +208,40 @@ pub struct Solver {
     pub damping_per_s: f32,
 }
 
-/// The backstop rows that lie on the skin: each reads one triangle of the surface, posed as the body mesh is.
+/// The backstop rows that lie on the skin: each reads the nearest triangle of the file's [`SkinSurface`] to its particle,
+/// picked every frame (`surface`).
 ///
-/// `A` rows of the backstop's `K`, on `V` vertices of the surface. The other rows read a cloth below
-/// ([`SimRow`]); each of the `K` is in one list, once.
+/// `A` rows of the backstop's `K`. The other rows read a cloth below ([`SimRow`]); each of the `K` is in one list, once.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackstopSkin {
+    /// How many of the surface's first triangles the cloth reads: the layers beneath it. At least 1, at most the
+    /// surface's.
+    pub surface_triangles: u32,
     /// The row of the backstop (`0..K`) each skin row is, `A`.
     pub rows: Vec<u32>,
-    /// The triangle each row reads, three vertices of the surface, `A`.
-    pub corner: Vec<[u32; 3]>,
-    /// The barycentric weights of the row's surface point in its triangle, `A`.
-    pub share: Vec<[f32; 3]>,
-    /// How far the plane stands out along the triangle's normal, file units, `A`.
+    /// How far the plane stands out along its normal, file units, `A`.
     pub standoff: Vec<f32>,
-    /// The surface's vertices at rest, in the rest model space, `V`.
+}
+
+/// The skin surface every cloth's skin rows read, once for the file: the vertices of the body and of the skinned layers
+/// below the cloths, posed as the body mesh is, and the triangles over them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkinSurface {
+    /// The glTF skin whose joints [`joints`](Self::joints) index; every cloth that reads the surface is on it.
+    pub skin: usize,
+    /// What a distance is rounded to before a tie goes to the lowest triangle index, file units. The writer gives the
+    /// dressing's 10 micrometres in the file's unit.
+    pub pick_quantum: f32,
+    /// The shortest sum of area-weighted normals that is a vertex normal, file units squared.
+    pub normal_area_min: f32,
+    /// The vertices at rest, in the rest model space, `V`.
     pub position: Vec<[f32; 3]>,
-    /// The skin joints (slots of the cloth's skin) that carry each vertex, `V`.
+    /// The skin joints (slots of the skin) that carry each vertex, `V`.
     pub joints: Vec<[u16; 4]>,
     /// Their weights, `V`.
     pub weights: Vec<[f32; 4]>,
+    /// The triangles over the vertices, wound outward, `T`.
+    pub triangles: Vec<[u32; 3]>,
 }
 
 /// A backstop row that reads the surface of a cloth below instead of the skin.
@@ -275,7 +314,7 @@ pub struct FileCloth {
     pub pin_weights: Vec<[f32; 4]>,
     /// The proxy's triangles over particles, `T`.
     pub triangles: Vec<[u32; 3]>,
-    /// The skin of the backstop rows, if the cloth has a backstop.
+    /// The backstop rows that lie on the skin, if the cloth has any.
     pub backstop: Option<BackstopSkin>,
     /// The backstop rows that read a cloth below.
     pub sim_rows: Vec<SimRow>,
@@ -292,6 +331,8 @@ pub struct FileCloth {
 pub struct ClothFile {
     /// What every cloth shares.
     pub solver: Solver,
+    /// The skin surface the cloths' skin rows read, if any does.
+    pub surface: Option<SkinSurface>,
     /// The cloths, inner first.
     pub cloths: Vec<FileCloth>,
 }
@@ -634,26 +675,21 @@ fn read_cloth(
         backstop_offset_m = reader.scalars::<f32>("backstop.offset")?;
     }
     let mut backstop = None;
-    let skin_paths =
-        ["backstop.skin.row", "backstop.skin.corner", "backstop.skin.share", "backstop.skin.standoff"];
-    let surface_paths = ["backstop.surface.position", "backstop.surface.joints", "backstop.surface.weights"];
-    let has_skin = group_present(&reader, &skin_paths)?;
-    if has_skin != group_present(&reader, &surface_paths)? {
-        return Err(refuse(
-            name,
-            ExportRule::MissingAccessor,
-            "backstop.skin and backstop.surface come together",
-        ));
-    }
-    if has_skin {
+    if group_present(&reader, &["backstop.skin.row", "backstop.skin.standoff"])? {
+        let surface_triangles = reader
+            .json
+            .get("backstop")
+            .and_then(|b| b.get("skin"))
+            .and_then(|s| s.get("surfaceTriangles"))
+            .and_then(|n| n.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                refuse(name, ExportRule::SurfaceTrianglesInvalid, "backstop.skin.surfaceTriangles is missing")
+            })?;
         backstop = Some(BackstopSkin {
+            surface_triangles,
             rows: reader.scalars("backstop.skin.row")?,
-            corner: reader.rows("backstop.skin.corner")?,
-            share: reader.rows("backstop.skin.share")?,
             standoff: reader.scalars("backstop.skin.standoff")?,
-            position: reader.rows("backstop.surface.position")?,
-            joints: reader.rows("backstop.surface.joints")?,
-            weights: reader.rows("backstop.surface.weights")?,
         });
     }
     let mut sim_rows = Vec::new();
@@ -772,10 +808,7 @@ fn read_cloth(
         finite(name, "particles.settled", flat3(s))?;
     }
     if let Some(b) = &backstop {
-        finite(name, "backstop.skin.share", flat3(&b.share))?;
         finite(name, "backstop.skin.standoff", b.standoff.iter().copied())?;
-        finite(name, "backstop.surface.position", flat3(&b.position))?;
-        finite(name, "backstop.surface.weights", flat4(&b.weights))?;
     }
     for r in &sim_rows {
         finite(name, "backstop.sim", r.weights.into_iter().chain([r.standoff]))?;
@@ -844,23 +877,7 @@ fn read_cloth(
         ],
     )?;
     if let Some(b) = &backstop {
-        disagree(
-            name,
-            &[
-                ("backstop.skin.row", b.rows.len()),
-                ("backstop.skin.corner", b.corner.len()),
-                ("backstop.skin.share", b.share.len()),
-                ("backstop.skin.standoff", b.standoff.len()),
-            ],
-        )?;
-        disagree(
-            name,
-            &[
-                ("backstop.surface.position", b.position.len()),
-                ("backstop.surface.joints", b.joints.len()),
-                ("backstop.surface.weights", b.weights.len()),
-            ],
-        )?;
+        disagree(name, &[("backstop.skin.row", b.rows.len()), ("backstop.skin.standoff", b.standoff.len())])?;
     }
     disagree(
         name,
@@ -914,9 +931,6 @@ fn read_cloth(
         ));
     };
     joints_in(name, "particles.pinJoints", skin, pin_joints.iter().flatten().copied(), joints)?;
-    if let Some(b) = &backstop {
-        joints_in(name, "backstop.surface.joints", skin, b.joints.iter().flatten().copied(), joints)?;
-    }
     joints_in(name, "colliders.capsules.joint", skin, capsules.iter().map(|c| c.joint), joints)?;
     joints_in(name, "colliders.spheres.joint", skin, spheres.iter().map(|s| s.joint), joints)?;
     index_in(name, "constraints.distance.pairs", distance_pairs.iter().flatten().copied(), n, false)?;
@@ -961,7 +975,13 @@ fn read_cloth(
     }
     if let Some(b) = &backstop {
         index_in(name, "backstop.skin.row", b.rows.iter().copied(), rows, false)?;
-        index_in(name, "backstop.skin.corner", b.corner.iter().flatten().copied(), b.position.len(), false)?;
+        if b.standoff.iter().any(|&s| s < 0.0) {
+            return Err(refuse(
+                name,
+                ExportRule::NegativeStandoff,
+                "backstop.skin.standoff holds a negative length",
+            ));
+        }
     }
     index_in(name, "backstop.sim.row", sim_rows.iter().map(|r| r.row), rows, false)?;
     if rows > 0 {
@@ -1047,6 +1067,79 @@ fn read_cloth(
     Ok((cloth, n, joints))
 }
 
+/// The file's skin surface: its arrays agree, are finite, in range and of a size a loader holds.
+fn read_surface(
+    gltf: &gltf::Gltf,
+    json: &gltf::json::Value,
+    skin_joints: &dyn Fn(usize) -> Option<usize>,
+) -> Result<SkinSurface, ExportError> {
+    const NAME: &str = "surface";
+    let malformed = |detail: String| refuse(NAME, ExportRule::Malformed, detail);
+    let skin = json
+        .get("skin")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .ok_or_else(|| malformed("surface.skin is missing or not a non-negative integer".into()))?;
+    let constant = |key: &str| {
+        let value = json.get(key).and_then(|v| v.as_f64()).ok_or_else(|| {
+            refuse(
+                NAME,
+                ExportRule::SurfaceConstantInvalid,
+                format!("surface.{key} is missing or not a number"),
+            )
+        })? as f32;
+        if value.is_finite() && value > 0.0 {
+            Ok(value)
+        } else {
+            Err(refuse(
+                NAME,
+                ExportRule::SurfaceConstantInvalid,
+                format!("surface.{key} is {value}, not a positive number"),
+            ))
+        }
+    };
+    let (pick_quantum, normal_area_min) = (constant("pickQuantum")?, constant("vertexNormalAreaMin")?);
+    let reader = Reader { source: Blob { gltf }, json, name: NAME };
+    let position: Vec<[f32; 3]> = reader.rows("position")?;
+    let joints: Vec<[u16; 4]> = reader.rows("joints")?;
+    let weights: Vec<[f32; 4]> = reader.rows("weights")?;
+    let triangles: Vec<[u32; 3]> = reader.rows("triangles")?;
+    disagree(
+        NAME,
+        &[
+            ("surface.position", position.len()),
+            ("surface.joints", joints.len()),
+            ("surface.weights", weights.len()),
+        ],
+    )?;
+    if position.is_empty() || triangles.is_empty() {
+        return Err(refuse(NAME, ExportRule::MissingAccessor, "the surface has no vertices or no triangles"));
+    }
+    if position.len() > MAX_SURFACE_VERTICES || triangles.len() > MAX_SURFACE_TRIANGLES {
+        return Err(refuse(
+            NAME,
+            ExportRule::SurfaceTooBig,
+            format!(
+                "{} vertices and {} triangles, at most {MAX_SURFACE_VERTICES} and {MAX_SURFACE_TRIANGLES}",
+                position.len(),
+                triangles.len()
+            ),
+        ));
+    }
+    finite(NAME, "surface.position", flat3(&position))?;
+    finite(NAME, "surface.weights", flat4(&weights))?;
+    index_in(NAME, "surface.triangles", triangles.iter().flatten().copied(), position.len(), false)?;
+    let Some(count) = skin_joints(skin) else {
+        return Err(refuse(
+            NAME,
+            ExportRule::ClothNamesNoSkin,
+            format!("skin {skin} is not one of the file's skins"),
+        ));
+    };
+    joints_in(NAME, "surface.joints", skin, joints.iter().flatten().copied(), count)?;
+    Ok(SkinSurface { skin, pick_quantum, normal_area_min, position, joints, weights, triangles })
+}
+
 /// Reads the extension from a loaded glTF: `Ok(None)` if the file does not carry it, the cloths if it does, and
 /// the first rule it breaks if it is malformed. The GLB's BIN chunk must hold every accessor.
 pub fn read(gltf: &gltf::Gltf) -> Result<Option<ClothFile>, ExportError> {
@@ -1113,6 +1206,7 @@ pub fn read(gltf: &gltf::Gltf) -> Result<Option<ClothFile>, ExportError> {
         ));
     }
     let skin_joint_counts = |skin: usize| gltf.document.skins().nth(skin).map(|s| s.joints().count());
+    let surface = body.get("surface").map(|json| read_surface(gltf, json, &skin_joint_counts)).transpose()?;
     let mut cloths = Vec::with_capacity(entries.len());
     let mut particles = 0;
     for (position, entry) in entries.iter().enumerate() {
@@ -1129,6 +1223,51 @@ pub fn read(gltf: &gltf::Gltf) -> Result<Option<ClothFile>, ExportError> {
                 cloths.len()
             ),
         ));
+    }
+    // The skin rows read one surface: there must be one, on the skin they are on, and something must read it.
+    let readers: Vec<&FileCloth> = cloths.iter().filter(|c| c.backstop.is_some()).collect();
+    match &surface {
+        None => {
+            if let Some(cloth) = readers.first() {
+                return Err(refuse(
+                    &cloth.name,
+                    ExportRule::SurfaceMissing,
+                    "backstop.skin rows read a skin surface the file does not hold",
+                ));
+            }
+        }
+        Some(surface) => {
+            if readers.is_empty() {
+                return Err(refuse(
+                    "surface",
+                    ExportRule::SurfaceNotReadByAnyCloth,
+                    "the file holds a skin surface and no cloth reads it",
+                ));
+            }
+            for cloth in &readers {
+                let reads = cloth.backstop.as_ref().map_or(0, |b| b.surface_triangles as usize);
+                if reads == 0 || reads > surface.triangles.len() {
+                    return Err(refuse(
+                        &cloth.name,
+                        ExportRule::SurfaceTrianglesInvalid,
+                        format!(
+                            "backstop.skin.surfaceTriangles is {reads}; the surface has {} and a cloth reads the first of them, at least one",
+                            surface.triangles.len()
+                        ),
+                    ));
+                }
+            }
+            if let Some(cloth) = readers.iter().find(|c| c.skin != surface.skin) {
+                return Err(refuse(
+                    &cloth.name,
+                    ExportRule::SurfaceSkinDiffers,
+                    format!(
+                        "the cloth is on skin {} and the file's skin surface on skin {}",
+                        cloth.skin, surface.skin
+                    ),
+                ));
+            }
+        }
     }
     // A backstop row reads a triangle of a cloth below: it must be one the cloth has.
     for cloth in &cloths {
@@ -1152,7 +1291,7 @@ pub fn read(gltf: &gltf::Gltf) -> Result<Option<ClothFile>, ExportError> {
         check_garment(gltf, cloth)?;
         check_unit_scale(gltf, cloth.skin, &cloth.name)?;
     }
-    Ok(Some(ClothFile { solver, cloths }))
+    Ok(Some(ClothFile { solver, surface, cloths }))
 }
 
 /// The cloth's node must be a mesh of one primitive, skinned by the cloth's skin, with a binding row for each of its

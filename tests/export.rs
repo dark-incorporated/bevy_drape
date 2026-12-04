@@ -119,6 +119,42 @@ fn every_file_level_rule_has_its_writers_name() {
             tampered("cape.glb", |j| cloth(j)["skin"] = json!(7)),
         ),
         (
+            ExportRule::SurfaceMissing,
+            "backstop_surface_missing",
+            tampered("cape.glb", |j| {
+                j["extensions"]["DARKINC_xpbd_cloth"].as_object_mut().unwrap().remove("surface");
+            }),
+        ),
+        (
+            ExportRule::SurfaceNotReadByAnyCloth,
+            "surface_not_read_by_any_cloth",
+            tampered("cape.glb", |j| {
+                cloth(j).as_object_mut().unwrap().remove("backstop");
+            }),
+        ),
+        (
+            ExportRule::SurfaceTrianglesInvalid,
+            "surface_triangles_invalid",
+            tampered("cape.glb", |j| cloth(j)["backstop"]["skin"]["surfaceTriangles"] = json!(0)),
+        ),
+        (
+            ExportRule::SurfaceTrianglesInvalid,
+            "surface_triangles_invalid",
+            tampered("cape.glb", |j| cloth(j)["backstop"]["skin"]["surfaceTriangles"] = json!(u32::MAX)),
+        ),
+        (
+            ExportRule::SurfaceConstantInvalid,
+            "surface_constant_invalid",
+            tampered("cape.glb", |j| {
+                j["extensions"]["DARKINC_xpbd_cloth"]["surface"]["pickQuantum"] = json!(0.0)
+            }),
+        ),
+        (
+            ExportRule::NegativeStandoff,
+            "negative_standoff",
+            broken("cape.glb", 0, "backstop.skin.standoff", |j, bin, a| put_f32(bin, offset_of(j, a), -0.01)),
+        ),
+        (
             ExportRule::GarmentMismatch,
             "garment_does_not_match_cloth",
             tampered("cape.glb", |j| cloth(j)["node"] = json!(0)),
@@ -151,8 +187,8 @@ fn every_accessor_rule_has_its_writers_name() {
         ),
         (
             ExportRule::MissingAccessor,
-            broken("cape.glb", 0, "backstop.surface.joints", |j, _, _| {
-                cloth(j)["backstop"]["surface"].as_object_mut().unwrap().remove("joints");
+            tampered("cape.glb", |j| {
+                j["extensions"]["DARKINC_xpbd_cloth"]["surface"].as_object_mut().unwrap().remove("joints");
             }),
         ),
         (
@@ -471,6 +507,13 @@ fn every_rule_name_is_the_writers() {
         "backstop_rows_not_partitioned",
         "cloth_names_no_skin",
         "extension_required_not_used",
+        "backstop_surface_missing",
+        "surface_skin_differs",
+        "surface_not_read_by_any_cloth",
+        "surface_too_big",
+        "negative_standoff",
+        "surface_constant_invalid",
+        "surface_triangles_invalid",
     ];
     use ExportRule::*;
     let ours = [
@@ -500,6 +543,13 @@ fn every_rule_name_is_the_writers() {
         BackstopRowsNotPartitioned,
         ClothNamesNoSkin,
         ExtensionRequiredNotUsed,
+        SurfaceMissing,
+        SurfaceSkinDiffers,
+        SurfaceNotReadByAnyCloth,
+        SurfaceTooBig,
+        NegativeStandoff,
+        SurfaceConstantInvalid,
+        SurfaceTrianglesInvalid,
     ];
     assert_eq!(ours.map(ExportRule::name), writers);
 }

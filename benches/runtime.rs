@@ -2,8 +2,9 @@
 //!
 //! `cargo bench --bench runtime` (release profile). Two figures per fixture:
 //!
-//! * **stack**: the pose layer and the step for one frame (8 substeps, every cloth of the character, one thread),
-//!   with the skeleton swaying 5 cm at 1 Hz;
+//! * **stack**: the pose layer, the skin pick and the step for one frame (8 substeps, every cloth of the character,
+//!   one thread), with the skeleton swaying 5 cm at 1 Hz and its odd joints turning a little, so that the skin is
+//!   not rigid and the pick follows the body;
 //! * **frame**: one `App::update()` of a headless app that holds the character, with the plugin minus the same
 //!   app without it. That difference is everything the plugin adds to a frame: the world matrices of the skeleton
 //!   and the garments, the skinning matrices, the stack, the CPU skin of the vertices the cloth does not place, the
@@ -73,9 +74,15 @@ fn file(name: &str) -> export::ClothFile {
     export::read(&Gltf::from_slice_without_validation(&bytes).unwrap()).unwrap().unwrap()
 }
 
-fn stack_ms(cloths: Vec<export::FileCloth>) -> (f64, f64) {
+/// A rotation about +y by `angle` radians and a move along x, as a skinning matrix.
+fn turned(angle: f32, x: f32) -> Skinning {
+    let (s, c) = angle.sin_cos();
+    [[c, 0.0, s, x], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, c, 0.0]]
+}
+
+fn stack_ms(cloths: Vec<export::FileCloth>, surface: Option<export::SkinSurface>) -> (f64, f64) {
     let count = cloths.len();
-    let mut stack = ClothStack::new(cloths).unwrap();
+    let mut stack = ClothStack::new(cloths, surface).unwrap();
     let still: Skinning = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
     let mut mats = vec![[still; JOINTS]; count];
     let joints = vec![JOINTS; count];
@@ -85,7 +92,9 @@ fn stack_ms(cloths: Vec<export::FileCloth>) -> (f64, f64) {
     }
     measure(|frame| {
         for m in mats.iter_mut() {
-            m.iter_mut().for_each(|j| j[0][3] = sway(frame));
+            for (joint, matrix) in m.iter_mut().enumerate() {
+                *matrix = turned(if joint % 2 == 1 { 0.2 * sway(frame) } else { 0.0 }, sway(frame));
+            }
         }
         let r: Vec<&[Skinning]> = mats.iter().map(|m| m.as_slice()).collect();
         stack.step(&r, &joints, 8).unwrap();
@@ -157,15 +166,19 @@ fn main() {
     println!("{:<34} {:>12} {:>12}", "per character, per 60 Hz frame", "best ms", "median ms");
     let skirt_cape = file("skirt_cape.glb");
     let cape = file("cape.glb");
+    let traveller = file("traveller.glb");
     let rows = [
-        ("stack: cape (204 particles)", stack_ms(cape.cloths.clone())),
-        ("stack: skirt (392)", stack_ms(skirt_cape.cloths[..1].to_vec())),
-        ("stack: skirt + cape (596)", stack_ms(skirt_cape.cloths.clone())),
+        ("stack: cape (204 particles)", stack_ms(cape.cloths.clone(), cape.surface.clone())),
+        ("stack: skirt (392)", stack_ms(skirt_cape.cloths[..1].to_vec(), skirt_cape.surface.clone())),
+        ("stack: skirt + cape (596)", stack_ms(skirt_cape.cloths.clone(), skirt_cape.surface.clone())),
+        ("stack: traveller cape (204)", stack_ms(traveller.cloths.clone(), traveller.surface.clone())),
     ];
     for (name, (best, median)) in rows {
         println!("{name:<34} {best:>12.3} {median:>12.3}");
     }
-    for (name, glb) in [("cape", "cape.glb"), ("skirt + cape", "skirt_cape.glb")] {
+    for (name, glb) in
+        [("cape", "cape.glb"), ("skirt + cape", "skirt_cape.glb"), ("traveller", "traveller.glb")]
+    {
         let (with_b, with_m) = frame_ms(glb, true);
         let (base_b, base_m) = frame_ms(glb, false);
         println!("{:<34} {:>12.3} {:>12.3}", format!("frame: {name}, plugin"), with_b, with_m);

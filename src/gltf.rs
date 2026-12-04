@@ -99,7 +99,7 @@ impl GltfExtensionHandler for ClothGltfHandler {
             Err(e) => return self.fault(&path, &e.cloth, e.rule.name(), &e.detail),
         };
         let nodes: Vec<usize> = file.cloths.iter().map(|c| c.node).collect();
-        match ClothStack::new(file.cloths) {
+        match ClothStack::new(file.cloths, file.surface) {
             Ok(stack) => {
                 self.seen = vec![false; nodes.len()];
                 self.nodes = nodes;
