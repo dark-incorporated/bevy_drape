@@ -107,6 +107,13 @@ impl Layer {
     pub fn rig(&self) -> &Rig<f32> {
         self.sim.rig()
     }
+
+    /// The body's pose at the end of the last window the layer stepped: the pins' targets, the backstop surface
+    /// and the colliders as the cloth saw them. (A backstop row that reads a cloth below holds the value the
+    /// pose layer wrote, not the one the stack read.)
+    pub fn pose(&self) -> &Pose<f32> {
+        &self.prev
+    }
 }
 
 /// The cloths of a character in stepping order.

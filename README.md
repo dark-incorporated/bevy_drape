@@ -90,13 +90,14 @@ is refused.
 - **The mesh.** The garment's `Mesh` asset must keep its CPU copy (`RenderAssetUsages::MAIN_WORLD`, which Bevy's glTF
   loader gives by default): the runtime rewrites it every frame and Bevy re-uploads it. The copy is made at build, so the
   glTF's own mesh is untouched.
-- **Culling.** The garment gets `NoFrustumCulling` (its rest bounds are not its bounds once it swings).
+- **Culling.** The garment gets `NoFrustumCulling`. Bevy computes a mesh's `Aabb` once, from the mesh as loaded; the cloth leaves that box as soon as it swings, and the renderer would cull a garment whose swinging part is still on screen. The crate does not keep a per-frame `Aabb` (it would be a second pass over every vertex); the cost is that a garment is drawn even when it is off screen.
 - **The skeleton.** The hierarchy from the top of the scene to every joint and every garment must stay as it was at
   build; moving a joint's `Transform` is fine, reparenting it is not.
 - **Normals and tangents.** Each vertex's authored normal (and tangent) is rotated by the rotation that takes its rest
   face-normal sum to its current one, so a hard edge the artist left stays hard and a seam does not open.
-- **Not rendered here.** The tests are headless (`MinimalPlugins`), so they check what the plugin writes into the mesh
-  asset, in world space, against the cloth's own state, not what a GPU draws.
+- **Rendering.** The tests are headless (`MinimalPlugins`): they check what the plugin writes into the mesh asset, in
+  world space, against the cloth's own state. A GPU draws it in `examples/render.rs` (see [Render check](#render-check)):
+  Bevy draws a garment whose `Mesh3d` the plugin swapped for the instance's copy, with the skin taken off.
 
 ## Refusals
 
@@ -172,11 +173,37 @@ vertices for the last row). It does not include the GPU upload, which a headless
   file's sha256 to the one `Ladvien/golem_mcp` wrote.
 - `tests/rig.rs`: one case for each rule a rig can break.
 - `tests/export.rs`: one case for each rule of the file format, by tampering with a fixture; the writer's names.
-- `tests/skin.rs`: the pose layer, and a cape held outside a moving skirt only by reading it.
+- `tests/skin.rs`: the pose layer; a cape held outside a moving skirt only by reading it; and single joints turned one at a time (a shoulder, the spine, each thigh) with the pins, capsule ends, backstop rows and the CPU-skinned vertices of the written mesh compared with a linear-blend skin written in the test from the GLB's own `JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices` and node tree, to 1e-4 (a wrong joint or bind matrix fails it).
 - `tests/app.rs`: a fixture loaded on a `MinimalPlugins` app; every vertex of the written mesh drawn where the cloth is,
   to 0.1 mm, as a particle, on a proxy triangle and by the CPU's skin; two spawns with their own meshes; a scaled scene.
 - `tests/headless.rs`: 240 frames with no `WARN` and no `ERROR`. `tests/refusal.rs`: a malformed extension logs one
   `error!` naming the field, and the garment loads without cloth.
+
+## Render check
+
+`examples/render.rs` (feature `render`, not part of CI: it needs a GPU) draws a dressed GLB offscreen with `DefaultPlugins`,
+with the plugin on or off, at two poses of one animated joint, and writes PNGs. `examples/render_compare.py` judges them
+against limits written at the top of the file. What it was run on, once, on the Metal Mac (Apple M4 Pro), at Bevy 0.20.1,
+with the `skirt_cape` fixture with its body (`tests/fixtures/make_fixture.py` writes it; the fixture here has no body mesh),
+the spine turned 50 degrees about Y over 120 frames at a fixed 1/60 s, seen from 30 and 150 degrees round from the front:
+
+| View | Garment area, on / off | Mask overlap (IoU) | Centroid apart | Pixels no garment touches that differ | CPU-skinned waist, mean / p99 difference |
+|---|---|---|---|---|---|
+| settled, front | 1.010 | 0.974 | 2.0 px | 0 of 58,165 | 0.19 / 1 level (1013 px, judged) |
+| settled, back | 1.007 | 0.936 | 2.0 px | 0 of 42,252 | 4.5 / 41 (cape in front; not judged) |
+| turned, front | 1.088 | 0.880 | 9.5 px | 0 of 50,975 | 7.9 / 29 (cloth lags the twist; not judged) |
+| turned, back | 1.001 | 0.899 | 5.6 px | 0 of 45,106 | 24 / 129 (not judged) |
+
+The garment draws, and it sits where plain skinning puts it; the body and background (everything no garment covers
+or touches) are the same picture to the level. The only region where plugin and control must agree is the waist, whose
+vertices the CPU skins: there the two lit, untextured frames differ by 0.19 levels on average. Everywhere else the cloth
+is meant to differ from the skin, and does by the cloth's own swing. Run it:
+
+```sh
+cargo run --release --features render --example render -- glb=skirt_cape_with_body.glb out=frames tag=on_shaded plugin=1 \
+    bone=mixamorig:Spine axis=y deg=50 yaws=30,150     # then plugin=0 (the control), mask=1 and plain=1 in the same way
+python3 examples/render_compare.py frames skirt_cape_with_body.glb
+```
 
 `cargo test --doc` runs the doctests, which nextest does not. `tests/fixtures/README.md` says where the two GLBs came from.
 

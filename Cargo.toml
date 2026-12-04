@@ -45,6 +45,24 @@ bevy = { version = "0.20.1", default-features = false, features = [
 serde_json = "1"  # reads the golden files
 sha2 = "0.10"     # pins the golden files to the ones the Python reference wrote
 
+[features]
+# What `examples/render.rs` needs to draw a frame on a GPU. Off by default: the tests and CI run headless.
+render = [
+    "bevy/bevy_core_pipeline",
+    "bevy/bevy_light",
+    "bevy/bevy_pbr",
+    "bevy/bevy_render",
+    "bevy/bevy_window",
+    "bevy/multi_threaded",
+    "bevy/async_executor",
+    "bevy/tonemapping_luts",
+    "bevy/zstd_rust",
+]
+
+[[example]]
+name = "render"
+required-features = ["render"]
+
 [[bench]]
 name = "step"
 harness = false
@@ -66,4 +84,5 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 [package.metadata.docs.rs]
-all-features = true
+# The `render` feature only adds what an example draws with; the docs do not need a renderer.
+all-features = false
