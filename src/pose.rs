@@ -1,8 +1,8 @@
 //! The pose: the body-driven inputs of a substep, already in the cloth's model space.
 //!
 //! The reference's pose layer (skinning the pins, the backstop and the colliders by the joint transforms)
-//! produces these at the two ends of a frame; the step interpolates between them. Skinning is not in this
-//! crate yet.
+//! produces these at the two ends of a frame; the step interpolates between them. [`crate::skin::pose_layer`] is
+//! that layer.
 
 use crate::real::Real;
 use crate::rig::Rig;

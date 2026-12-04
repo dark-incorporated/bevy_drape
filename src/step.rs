@@ -193,6 +193,20 @@ impl<T: Real> ClothSim<T> {
         first: &Pose<T>,
         last: &Pose<T>,
     ) -> Result<&FrameReport, StepError> {
+        self.step_substeps(state, first, last, SUBSTEPS_PER_FRAME)
+    }
+
+    /// `count` substeps of [`SUBSTEP_S`] each, in place, from the pose `first` to the pose `last`: substep `s`
+    /// (0-based) reads the pose `(s + 1) / count` of the way. `count` of [`SUBSTEPS_PER_FRAME`] is
+    /// [`ClothSim::step_frame`], the same operations in the same order. A runtime that steps a variable frame
+    /// time as a whole number of substeps uses this: the step has no other clock.
+    pub fn step_substeps(
+        &mut self,
+        state: &mut State<T>,
+        first: &Pose<T>,
+        last: &Pose<T>,
+        count: usize,
+    ) -> Result<&FrameReport, StepError> {
         let cloth = || self.rig.arrays().name.clone();
         let n = self.rig.particle_count();
         if state.x.len() != n || state.v.len() != n {
@@ -213,8 +227,8 @@ impl<T: Real> ClothSim<T> {
         self.report.tether_pulls = 0;
         self.report.max_distance_pulls = 0;
         self.report.backstop_pushes = 0;
-        for s in 0..SUBSTEPS_PER_FRAME {
-            let t = T::from_f64((s + 1) as f64 / SUBSTEPS_PER_FRAME as f64);
+        for s in 0..count {
+            let t = T::from_f64((s + 1) as f64 / count as f64);
             Pose::lerp_into(first, last, t, &mut self.pose);
             self.substep(state);
         }

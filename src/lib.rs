@@ -1,6 +1,9 @@
 //! `bevy_drape`: XPBD cloth for the capes, skirts and dresses of a glTF character.
 //!
-//! The step is plain functions with no `App` in sight: build a [`Rig`] from its arrays, compile it into a
+//! [`ClothPlugin`] is the runtime: it reads the `DARKINC_xpbd_cloth` extension of a dressed GLB (see [`export`]),
+//! poses the cloth from the spawned skeleton, steps it and writes the garment's mesh; the README has the contract.
+//!
+//! Under it, the step is plain functions with no `App` in sight: build a [`Rig`] from its arrays, compile it into a
 //! [`ClothSim`], and give [`ClothSim::step_frame`] a [`State`] and the [`Pose`] the body has at the start and the
 //! end of the frame. It is generic over `f32` (the game) and `f64` (the reference): [`Real`].
 //!
@@ -50,14 +53,26 @@
 
 #![forbid(unsafe_code)]
 
+pub mod export;
+mod garment;
+mod gltf;
 mod pose;
 mod real;
 mod rig;
+mod runtime;
+pub mod skin;
+pub mod stack;
 mod step;
 
+pub use gltf::{ClothFault, ClothFaults, ClothGltfHandler};
 pub use pose::{Pose, PoseError};
 pub use real::Real;
 pub use rig::{Rig, RigArrays, RigError, RigRule};
+pub use runtime::{
+    ClothCharacter, ClothNode, ClothPlugin, ClothRejected, ClothRuntime, ClothSettings, ClothSystems,
+    ClothTimestep, MAX_CATCH_UP_SUBSTEPS,
+};
+pub use stack::{ClothError, ClothStack, Layer};
 pub use step::{ClothSim, FrameReport, State, StepError};
 
 /// Frames a second the reference runs at.

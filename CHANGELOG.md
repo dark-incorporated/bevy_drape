@@ -6,6 +6,15 @@ All notable changes to this crate are recorded here. The format follows [Keep a 
 
 ### Added
 
+- **The runtime: `ClothPlugin`.** Reads the `DARKINC_xpbd_cloth` extension that `golem_mcp`'s `dress_character` writes into a dressed GLB, through Bevy 0.20's glTF extension hook (`on_root`, `on_gltf_node`, `on_scene_completed`), poses the cloth from the spawned skeleton every frame in `PostUpdate` (`ClothSystems::{Build, Step, Write}`, after `AnimationSystems` and before `TransformSystems::Propagate`), steps it, and writes the garment's `POSITION`, `NORMAL` and `TANGENT` into its mesh asset. Components `ClothNode`, `ClothCharacter`, `ClothRuntime`, `ClothRejected`; resources `ClothSettings`, `ClothFaults`; `ClothTimestep::{Delta, Fixed(seconds)}` with a fixed 1/480 s substep, an accumulator and `MAX_CATCH_UP_SUBSTEPS`. A malformed extension is refused whole by the writer's rule names, logged once with `error!` naming the cloth, the rule and the field, and the garment loads without cloth.
+- **`export`:** the extension's reader (`export::read`), with the writer's limits and rule names; `skin`: the pose layer (`golem_blender.dressing.xpbd.pose.pose_layer` in `f32`); `stack`: `ClothStack`, the cloths of a file stepped inner first, with `backstop.sim` rows reading the cloth below (`golem_blender.dressing.xpbd.stack`).
+- **`ClothSim::step_substeps`:** any whole number of 1/480 s substeps; `step_frame` is `step_substeps` of eight.
+- **Tests and fixtures:** `tests/{export,skin,app,headless,refusal}.rs`, two GLBs written by golem's own worker under `tests/fixtures/` (provenance in its README), and `benches/runtime.rs`: milliseconds per 60 Hz frame per character.
+
+### Changed
+
+- **The crate now depends on Bevy 0.20** (`bevy_asset`, `bevy_gltf`, `bevy_mesh`, `bevy_camera`, `bevy_log`, `bevy_world_serialization`, no default features). The step (`Rig`, `ClothSim`, `Pose`, `State`) uses none of it.
+
 - **The XPBD cloth step as plain functions, generic over `f32` and `f64`.** `Rig::new(RigArrays)` validates a cloth once and refuses by the reference's rule names (`wrong_shape`, `colour_shares_particle`, `missing_tether`, ...); `ClothSim::new(rig)` compiles it; `ClothSim::step_frame(&mut State, &Pose, &Pose)` runs one 60 Hz frame of eight substeps (predict, distance, Bergou bend with the rest residual, tethers, max distance, backstop, capsules, spheres, velocity) and allocates nothing. `FrameReport` counts what each collider and limit did. There is no `App` and no dependency.
 - **`tests/golden.rs`:** the three golden files written by `Ladvien/golem_mcp`'s `scripts/write_cloth_golden.py` (`dc2b703`), replayed in `f64` bit for bit and in `f32` within tolerances fixed before the first run, plus a test that pins each copy's sha256 to the reference's.
 - **`tests/rig.rs`:** one case for each of the 23 rules a rig can break.

@@ -1,0 +1,1267 @@
+//! The `DARKINC_xpbd_cloth` glTF extension, read: what `golem_mcp`'s `cloth_export.py` writes into a dressed GLB.
+//!
+//! The extension sits at the root of the glTF, in `extensionsUsed` and never in `extensionsRequired`. Its JSON
+//! names accessors; the arrays live in the GLB's BIN chunk, which the loader hands to a handler at
+//! [`on_root`](bevy::gltf::extensions::GltfExtensionHandler::on_root), before it loads the buffers. A file is read
+//! whole or refused whole: a malformed cloth is an [`ExportError`] naming the cloth, the rule and the field, and
+//! the handler loads the garment without any of the file's cloths.
+//!
+//! The rule names are the writer's and reader's own (`RULE_*` in `cloth_export.py`, the same strings): a file
+//! `golem_mcp` refuses is refused here under the same name. This reader is stricter in one way only: it builds a
+//! [`Rig`](crate::Rig) of each cloth, whose own rules (`zero_rest_length`, `tether_anchor_not_pinned`, ...) are the
+//! reference's.
+//!
+//! Every length is in the file's units and every point in the file's frame (the render mesh's own), which are the
+//! units and frame the game's world uses when the glTF scene is spawned unscaled; [`FileCloth`] documents each
+//! array.
+
+use crate::rig::RigArrays;
+use bevy::gltf::gltf::{self, accessor::DataType, accessor::Dimensions, buffer::Source};
+use core::fmt;
+
+/// The extension's name.
+pub const EXTENSION: &str = "DARKINC_xpbd_cloth";
+/// The only `specVersion` this reads.
+pub const SPEC_VERSION: &str = "1.0";
+/// Substeps a second the file's step runs at: 8 substeps of 1/480 s a 60 Hz frame.
+pub const SUBSTEP_HZ: u64 = 480;
+/// Substeps in a frame the file names.
+pub const SUBSTEPS_PER_FRAME: u64 = 8;
+/// Passes of every constraint a substep the file names.
+pub const ITERATIONS_PER_SUBSTEP: u64 = 1;
+/// A `binding` row with no particle or no triangle.
+pub const NONE: u32 = 0xFFFF_FFFF;
+
+/// Most particles in one cloth. Chosen in the plan (section 7.4).
+pub const MAX_PARTICLES_PER_CLOTH: usize = 2048;
+/// Most particles in all the cloths of a file.
+pub const MAX_PARTICLES_PER_CHARACTER: usize = 4096;
+/// Most distance constraints in one cloth.
+pub const MAX_DISTANCE_CONSTRAINTS_PER_CLOTH: usize = 16384;
+/// Most bend stencils in one cloth.
+pub const MAX_BEND_STENCILS_PER_CLOTH: usize = 8192;
+/// Most capsules in one cloth.
+pub const MAX_CAPSULES_PER_CLOTH: usize = 32;
+/// Most cloths in a file.
+pub const MAX_CLOTHS_PER_FILE: usize = 8;
+/// Most distinct cloths one cloth's backstop reads.
+pub const MAX_LAYERS_BELOW_CLOTH: usize = 4;
+/// A skinning matrix (a joint's world matrix times its inverse bind matrix) has unit scale within this: each of
+/// its columns is 1 long to this. The writer holds the three singular values to it; the columns are the cheap
+/// check a frame can afford.
+pub const SCALE_TOL: f32 = 1.0e-3;
+
+/// Which rule a file broke. [`ExportRule::name`] is the writer's `RULE_*` string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExportRule {
+    /// More than [`MAX_PARTICLES_PER_CLOTH`] particles in a cloth.
+    TooManyParticles,
+    /// More than [`MAX_PARTICLES_PER_CHARACTER`] particles in the file.
+    TooManyParticlesInCharacter,
+    /// More than [`MAX_DISTANCE_CONSTRAINTS_PER_CLOTH`] distance constraints.
+    TooManyDistanceConstraints,
+    /// More than [`MAX_BEND_STENCILS_PER_CLOTH`] bend stencils.
+    TooManyBendStencils,
+    /// More than [`MAX_CAPSULES_PER_CLOTH`] capsules.
+    TooManyCapsules,
+    /// More than [`MAX_CLOTHS_PER_FILE`] cloths.
+    TooManyCloths,
+    /// A backstop reads more than [`MAX_LAYERS_BELOW_CLOTH`] cloths.
+    TooManyLayersBelow,
+    /// A skinning matrix with a scale.
+    SkinningMatrixNotUnitScale,
+    /// A joint index outside the skin.
+    JointOutsideSkin,
+    /// An index outside the array it names.
+    IndexOutsideItsArray,
+    /// A negative rest length.
+    NegativeRestLength,
+    /// An inverse mass below 0.
+    NegativeInverseMass,
+    /// A NaN or an infinity.
+    NonFinite,
+    /// An accessor the JSON does not have, or names but the file does not.
+    MissingAccessor,
+    /// An accessor of another component type or shape than the field's.
+    AccessorTypeMismatch,
+    /// An accessor whose bytes are not in the GLB's BIN chunk.
+    AccessorNotInTheGlbChunk,
+    /// A sparse or strided accessor.
+    AccessorIsSparseOrStrided,
+    /// A `specVersion` this does not read.
+    UnknownSpecVersion,
+    /// A `solver` step that is not the reference's.
+    SolverIsNotTheReferenceStep,
+    /// Arrays of one group with different row counts.
+    RowsDisagree,
+    /// Tether, max-distance or backstop rows that are not one per free particle.
+    RowsNotOnePerFreeParticle,
+    /// Colour ends that do not ascend strictly to the row count.
+    ColourEndsInvalid,
+    /// A backstop that reads a cloth that is not before it.
+    BackstopClothNotInner,
+    /// A cloth naming a skin the file does not have.
+    ClothNamesNoSkin,
+    /// An extension in `extensionsRequired`.
+    ExtensionRequiredNotUsed,
+    /// The extension's JSON is not the shape the spec gives it. (This reader's own rule.)
+    Malformed,
+    /// A cloth's node is not a single-primitive mesh skinned by the cloth's skin, or the binding does not have a
+    /// row for each of its vertices. (This reader's own rule.)
+    GarmentMismatch,
+}
+
+impl ExportRule {
+    /// The writer's name for the rule (`RULE_*` in `cloth_export.py`); [`ExportRule::Malformed`] is this
+    /// reader's own.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::TooManyParticles => "too_many_particles",
+            Self::TooManyParticlesInCharacter => "too_many_particles_in_character",
+            Self::TooManyDistanceConstraints => "too_many_distance_constraints",
+            Self::TooManyBendStencils => "too_many_bend_stencils",
+            Self::TooManyCapsules => "too_many_capsules",
+            Self::TooManyCloths => "too_many_cloths",
+            Self::TooManyLayersBelow => "too_many_layers_below",
+            Self::SkinningMatrixNotUnitScale => "skinning_matrix_not_unit_scale",
+            Self::JointOutsideSkin => "joint_outside_skin",
+            Self::IndexOutsideItsArray => "index_outside_its_array",
+            Self::NegativeRestLength => "negative_rest_length",
+            Self::NegativeInverseMass => "negative_inverse_mass",
+            Self::NonFinite => "non_finite",
+            Self::MissingAccessor => "missing_accessor",
+            Self::AccessorTypeMismatch => "accessor_type_mismatch",
+            Self::AccessorNotInTheGlbChunk => "accessor_not_in_the_glb_chunk",
+            Self::AccessorIsSparseOrStrided => "accessor_is_sparse_or_strided",
+            Self::UnknownSpecVersion => "unknown_spec_version",
+            Self::SolverIsNotTheReferenceStep => "solver_is_not_the_reference_step",
+            Self::RowsDisagree => "rows_disagree",
+            Self::RowsNotOnePerFreeParticle => "rows_not_one_per_free_particle",
+            Self::ColourEndsInvalid => "colour_ends_invalid",
+            Self::BackstopClothNotInner => "backstop_cloth_not_inner",
+            Self::ClothNamesNoSkin => "cloth_names_no_skin",
+            Self::ExtensionRequiredNotUsed => "extension_required_not_used",
+            Self::Malformed => "malformed_extension",
+            Self::GarmentMismatch => "garment_does_not_match_cloth",
+        }
+    }
+}
+
+/// A file the reader refuses: the cloth (or `"file"`), the rule and what was wrong, with the field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportError {
+    /// The cloth's name, or `"file"` for what is not one cloth's.
+    pub cloth: String,
+    /// The rule.
+    pub rule: ExportRule,
+    /// What was wrong, naming the field.
+    pub detail: String,
+}
+
+impl fmt::Display for ExportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cloth {:?}: {}: {}", self.cloth, self.rule.name(), self.detail)
+    }
+}
+
+impl std::error::Error for ExportError {}
+
+fn refuse(cloth: &str, rule: ExportRule, detail: impl Into<String>) -> ExportError {
+    ExportError { cloth: cloth.to_owned(), rule, detail: detail.into() }
+}
+
+/// What every cloth of a file shares: the world's gravity in the file's axes and units (length per second
+/// squared) and the damping per second. The step is the reference's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Solver {
+    /// Gravity, file units per second squared.
+    pub gravity: [f32; 3],
+    /// Linear damping, 1/s.
+    pub damping_per_s: f32,
+}
+
+/// Particles whose skin weights place the backstop surface: one row per free particle (`K` rows).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackstopSkin {
+    /// The surface point behind each row in the rest model space, `K`.
+    pub position: Vec<[f32; 3]>,
+    /// Its outward normal in the rest model space, `K`.
+    pub normal: Vec<[f32; 3]>,
+    /// The skin joints (slots of the cloth's skin) that carry the row, `K`.
+    pub joints: Vec<[u16; 4]>,
+    /// Their weights, `K`.
+    pub weights: Vec<[f32; 4]>,
+}
+
+/// A backstop row that reads the surface of a cloth below instead of the skin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimRow {
+    /// The row of the backstop (`0..K`) this replaces.
+    pub row: u32,
+    /// The cloth below, earlier in the file's list.
+    pub cloth: u32,
+    /// The triangle of that cloth's `triangles` it reads.
+    pub triangle: u32,
+    /// The barycentric coordinates of the point in the triangle.
+    pub weights: [f32; 3],
+    /// How far the surface point is moved out along the normal, file units.
+    pub standoff: f32,
+}
+
+/// A capsule on a joint, its end points in the rest model space.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapsuleSkin {
+    /// The joint's slot in the cloth's skin.
+    pub joint: u16,
+    /// One end.
+    pub a: [f32; 3],
+    /// The other end.
+    pub b: [f32; 3],
+}
+
+/// A sphere on a joint, its centre in the rest model space.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SphereSkin {
+    /// The joint's slot in the cloth's skin.
+    pub joint: u16,
+    /// The centre.
+    pub centre: [f32; 3],
+}
+
+/// How every vertex of the garment's render mesh follows the cloth: a particle, a proxy triangle, or its own skin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Binding {
+    /// The particle a vertex is, or [`NONE`].
+    pub particle: Vec<u32>,
+    /// Else the proxy triangle that places it, or [`NONE`] where it keeps its own skin weights.
+    pub triangle: Vec<u32>,
+    /// The barycentric coordinates in that triangle.
+    pub barycentric: Vec<[f32; 3]>,
+    /// The height along the triangle's unit normal, file units.
+    pub offset: Vec<f32>,
+}
+
+/// One cloth as the file holds it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileCloth {
+    /// The cloth's name, as the writer gave it.
+    pub name: String,
+    /// The glTF node of the garment's mesh.
+    pub node: usize,
+    /// The outfit layer the cloth belongs to.
+    pub layer: usize,
+    /// The glTF skin whose joints the slots below index.
+    pub skin: usize,
+    /// The step's arrays, with the solver's gravity and damping filled in. Validated by [`Rig::new`](crate::Rig::new)
+    /// later: [`read`] checks what the file format promises.
+    pub rig: RigArrays<f32>,
+    /// The cloth after the evaluator's settle, `N`, if the file has it.
+    pub settled: Option<Vec<[f32; 3]>>,
+    /// The skin joints that carry each particle, `N`.
+    pub pin_joints: Vec<[u16; 4]>,
+    /// Their weights, `N`.
+    pub pin_weights: Vec<[f32; 4]>,
+    /// The proxy's triangles over particles, `T`.
+    pub triangles: Vec<[u32; 3]>,
+    /// The skin of the backstop rows, if the cloth has a backstop.
+    pub backstop: Option<BackstopSkin>,
+    /// The backstop rows that read a cloth below.
+    pub sim_rows: Vec<SimRow>,
+    /// The capsules, their joints and end points.
+    pub capsules: Vec<CapsuleSkin>,
+    /// The spheres, their joints and centres.
+    pub spheres: Vec<SphereSkin>,
+    /// The binding of the garment mesh's vertices.
+    pub binding: Binding,
+}
+
+/// The extension, read: the shared solver and the cloths in stepping order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClothFile {
+    /// What every cloth shares.
+    pub solver: Solver,
+    /// The cloths, inner first.
+    pub cloths: Vec<FileCloth>,
+}
+
+/// A component type of an accessor.
+trait Component: Copy {
+    const TYPE: DataType;
+    const WIDTH: usize;
+    fn from_le(bytes: &[u8]) -> Self;
+}
+
+impl Component for f32 {
+    const TYPE: DataType = DataType::F32;
+    const WIDTH: usize = 4;
+    fn from_le(bytes: &[u8]) -> Self {
+        f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+}
+impl Component for u32 {
+    const TYPE: DataType = DataType::U32;
+    const WIDTH: usize = 4;
+    fn from_le(bytes: &[u8]) -> Self {
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+}
+impl Component for u16 {
+    const TYPE: DataType = DataType::U16;
+    const WIDTH: usize = 2;
+    fn from_le(bytes: &[u8]) -> Self {
+        u16::from_le_bytes([bytes[0], bytes[1]])
+    }
+}
+
+fn dimensions_of(width: usize) -> Dimensions {
+    match width {
+        1 => Dimensions::Scalar,
+        2 => Dimensions::Vec2,
+        3 => Dimensions::Vec3,
+        _ => Dimensions::Vec4,
+    }
+}
+
+/// The glTF being read, and the BIN chunk its accessors point into.
+struct Blob<'a> {
+    gltf: &'a gltf::Gltf,
+}
+
+impl Blob<'_> {
+    /// The bytes of accessor `index`, its count, after the checks that make them readable: the type, the shape, no
+    /// sparse part, no stride, and inside the GLB's BIN chunk.
+    fn bytes<T: Component>(
+        &self,
+        cloth: &str,
+        field: &str,
+        index: usize,
+        width: usize,
+    ) -> Result<(&[u8], usize), ExportError> {
+        let Some(accessor) = self.gltf.document.accessors().nth(index) else {
+            return Err(refuse(
+                cloth,
+                ExportRule::MissingAccessor,
+                format!("{field}: accessor {index} does not exist"),
+            ));
+        };
+        if accessor.data_type() != T::TYPE
+            || accessor.dimensions() != dimensions_of(width)
+            || accessor.normalized()
+        {
+            return Err(refuse(
+                cloth,
+                ExportRule::AccessorTypeMismatch,
+                format!(
+                    "{field}: accessor {index} is {:?} of {:?}, expected {:?} of {:?}",
+                    accessor.dimensions(),
+                    accessor.data_type(),
+                    dimensions_of(width),
+                    T::TYPE
+                ),
+            ));
+        }
+        let Some(view) = accessor.view().filter(|_| accessor.sparse().is_none()) else {
+            return Err(refuse(
+                cloth,
+                ExportRule::AccessorIsSparseOrStrided,
+                format!("{field}: accessor {index} is sparse or has no buffer view"),
+            ));
+        };
+        if view.stride().is_some() {
+            return Err(refuse(
+                cloth,
+                ExportRule::AccessorIsSparseOrStrided,
+                format!("{field}: accessor {index}'s buffer view is strided"),
+            ));
+        }
+        let (Source::Bin, Some(blob)) = (view.buffer().source(), self.gltf.blob.as_deref()) else {
+            return Err(refuse(
+                cloth,
+                ExportRule::AccessorNotInTheGlbChunk,
+                format!("{field}: accessor {index} is not in the GLB's BIN chunk"),
+            ));
+        };
+        let start = view.offset() + accessor.offset();
+        let need = accessor.count() * width * T::WIDTH;
+        if accessor.offset() + need > view.length() || start + need > blob.len() {
+            return Err(refuse(
+                cloth,
+                ExportRule::AccessorNotInTheGlbChunk,
+                format!("{field}: accessor {index} runs past its buffer view or the BIN chunk"),
+            ));
+        }
+        Ok((&blob[start..start + need], accessor.count()))
+    }
+
+    fn rows<T: Component, const W: usize>(
+        &self,
+        cloth: &str,
+        field: &str,
+        index: usize,
+    ) -> Result<Vec<[T; W]>, ExportError> {
+        let (bytes, count) = self.bytes::<T>(cloth, field, index, W)?;
+        let mut out = Vec::with_capacity(count);
+        for row in bytes.chunks_exact(W * T::WIDTH) {
+            out.push(core::array::from_fn(|k| T::from_le(&row[k * T::WIDTH..])));
+        }
+        Ok(out)
+    }
+
+    fn scalars<T: Component>(&self, cloth: &str, field: &str, index: usize) -> Result<Vec<T>, ExportError> {
+        let (bytes, _) = self.bytes::<T>(cloth, field, index, 1)?;
+        Ok(bytes.chunks_exact(T::WIDTH).map(|b| T::from_le(b)).collect())
+    }
+}
+
+/// One cloth's JSON and the file it is read from.
+struct Reader<'a> {
+    source: Blob<'a>,
+    json: &'a gltf::json::Value,
+    name: &'a str,
+}
+
+impl Reader<'_> {
+    fn index(&self, path: &str) -> Result<Option<usize>, ExportError> {
+        let mut node = self.json;
+        for key in path.split('.') {
+            match node.get(key) {
+                Some(next) => node = next,
+                None => return Ok(None),
+            }
+        }
+        node.as_u64().map(|v| Some(v as usize)).ok_or_else(|| {
+            refuse(self.name, ExportRule::MissingAccessor, format!("{path} is {node}, not an accessor index"))
+        })
+    }
+
+    fn optional_rows<T: Component, const W: usize>(
+        &self,
+        path: &str,
+    ) -> Result<Option<Vec<[T; W]>>, ExportError> {
+        self.index(path)?.map(|i| self.source.rows::<T, W>(self.name, path, i)).transpose()
+    }
+
+    fn optional_scalars<T: Component>(&self, path: &str) -> Result<Option<Vec<T>>, ExportError> {
+        self.index(path)?.map(|i| self.source.scalars::<T>(self.name, path, i)).transpose()
+    }
+
+    fn rows<T: Component, const W: usize>(&self, path: &str) -> Result<Vec<[T; W]>, ExportError> {
+        self.optional_rows(path)?.ok_or_else(|| {
+            refuse(self.name, ExportRule::MissingAccessor, format!("{path} and its group are missing"))
+        })
+    }
+
+    fn scalars<T: Component>(&self, path: &str) -> Result<Vec<T>, ExportError> {
+        self.optional_scalars(path)?.ok_or_else(|| {
+            refuse(self.name, ExportRule::MissingAccessor, format!("{path} and its group are missing"))
+        })
+    }
+}
+
+/// A group of optional accessors: all there or all absent.
+fn group_present(reader: &Reader<'_>, paths: &[&str]) -> Result<bool, ExportError> {
+    let mut have = Vec::new();
+    let mut absent = Vec::new();
+    for path in paths {
+        if reader.index(path)?.is_some() {
+            have.push(*path);
+        } else {
+            absent.push(*path);
+        }
+    }
+    match (have.first(), absent.first()) {
+        (None, _) => Ok(false),
+        (Some(_), None) => Ok(true),
+        (Some(have), Some(absent)) => Err(refuse(
+            reader.name,
+            ExportRule::MissingAccessor,
+            format!("{absent} is missing; its group {have} is there"),
+        )),
+    }
+}
+
+fn disagree(name: &str, counts: &[(&str, usize)]) -> Result<(), ExportError> {
+    let first = counts.first().map_or(0, |c| c.1);
+    if counts.iter().any(|c| c.1 != first) {
+        return Err(refuse(name, ExportRule::RowsDisagree, format!("{counts:?}")));
+    }
+    Ok(())
+}
+
+fn finite(name: &str, field: &str, values: impl IntoIterator<Item = f32>) -> Result<(), ExportError> {
+    if values.into_iter().all(f32::is_finite) {
+        Ok(())
+    } else {
+        Err(refuse(name, ExportRule::NonFinite, format!("{field} holds a NaN or an infinity")))
+    }
+}
+
+fn flat3(rows: &[[f32; 3]]) -> impl Iterator<Item = f32> + '_ {
+    rows.iter().flatten().copied()
+}
+
+fn flat4(rows: &[[f32; 4]]) -> impl Iterator<Item = f32> + '_ {
+    rows.iter().flatten().copied()
+}
+
+fn index_in(
+    name: &str,
+    field: &str,
+    values: impl IntoIterator<Item = u32>,
+    bound: usize,
+    none_allowed: bool,
+) -> Result<(), ExportError> {
+    let worst =
+        values.into_iter().filter(|&v| !(none_allowed && v == NONE)).filter(|&v| v as usize >= bound).max();
+    match worst {
+        Some(v) => Err(refuse(
+            name,
+            ExportRule::IndexOutsideItsArray,
+            format!("{field} names {v}, and there are {bound} to name"),
+        )),
+        None => Ok(()),
+    }
+}
+
+fn joints_in(
+    name: &str,
+    field: &str,
+    skin: usize,
+    values: impl IntoIterator<Item = u16>,
+    joints: usize,
+) -> Result<(), ExportError> {
+    match values.into_iter().filter(|&v| v as usize >= joints).max() {
+        Some(v) => Err(refuse(
+            name,
+            ExportRule::JointOutsideSkin,
+            format!("{field} names joint {v}, and skin {skin} has {joints}"),
+        )),
+        None => Ok(()),
+    }
+}
+
+fn colour_ends(name: &str, field: &str, ends: &[u32], rows: usize) -> Result<(), ExportError> {
+    let ascends = ends.first().is_some_and(|&e| e > 0) && ends.windows(2).all(|w| w[0] < w[1]);
+    if ascends && ends.last().copied().map(|e| e as usize) == Some(rows) {
+        Ok(())
+    } else {
+        let head: Vec<u32> = ends.iter().copied().take(8).collect();
+        Err(refuse(
+            name,
+            ExportRule::ColourEndsInvalid,
+            format!("{field} must ascend strictly and end at {rows}, got {head:?}"),
+        ))
+    }
+}
+
+fn read_cloth(
+    gltf: &gltf::Gltf,
+    json: &gltf::json::Value,
+    position: usize,
+    solver: Solver,
+    skin_joints: &dyn Fn(usize) -> Option<usize>,
+) -> Result<(FileCloth, usize, usize), ExportError> {
+    let name = json.get("name").and_then(|v| v.as_str()).unwrap_or("(unnamed)");
+    let as_usize = |key: &str| {
+        json.get(key).and_then(|v| v.as_u64()).map(|v| v as usize).ok_or_else(|| {
+            refuse(name, ExportRule::Malformed, format!("{key} is missing or not a non-negative integer"))
+        })
+    };
+    let (node, layer, skin) = (as_usize("node")?, as_usize("layer")?, as_usize("skin")?);
+    let reader = Reader { source: Blob { gltf }, json, name };
+
+    // Required groups.
+    let rest: Vec<[f32; 3]> = reader.rows("particles.rest")?;
+    let inverse_mass: Vec<f32> = reader.scalars("particles.inverseMass")?;
+    let pin_joints: Vec<[u16; 4]> = reader.rows("particles.pinJoints")?;
+    let pin_weights: Vec<[f32; 4]> = reader.rows("particles.pinWeights")?;
+    let triangles: Vec<[u32; 3]> = reader.rows("triangles")?;
+    let distance_pairs: Vec<[u32; 2]> = reader.rows("constraints.distance.pairs")?;
+    let distance_rest_m: Vec<f32> = reader.scalars("constraints.distance.restLength")?;
+    let distance_compliance: Vec<f32> = reader.scalars("constraints.distance.compliance")?;
+    let distance_colour_ends: Vec<u32> = reader.scalars("constraints.distance.colourEnds")?;
+    let tether_particle: Vec<u32> = reader.scalars("constraints.tether.particle")?;
+    let tether_anchor: Vec<u32> = reader.scalars("constraints.tether.anchor")?;
+    let tether_length_m: Vec<f32> = reader.scalars("constraints.tether.maxLength")?;
+    let binding = Binding {
+        particle: reader.scalars("binding.particle")?,
+        triangle: reader.scalars("binding.triangle")?,
+        barycentric: reader.rows("binding.barycentric")?,
+        offset: reader.scalars("binding.offset")?,
+    };
+    let settled: Option<Vec<[f32; 3]>> = reader.optional_rows("particles.settled")?;
+
+    // Optional groups.
+    let (mut bend_ids, mut bend_k, mut bend_rest_m, mut bend_compliance, mut bend_colour_ends) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    if group_present(
+        &reader,
+        &[
+            "constraints.bend.ids",
+            "constraints.bend.weights",
+            "constraints.bend.restResidual",
+            "constraints.bend.compliance",
+            "constraints.bend.colourEnds",
+        ],
+    )? {
+        bend_ids = reader.rows::<u32, 4>("constraints.bend.ids")?;
+        bend_k = reader.rows::<f32, 4>("constraints.bend.weights")?;
+        bend_rest_m = reader.rows::<f32, 3>("constraints.bend.restResidual")?;
+        bend_compliance = reader.scalars::<f32>("constraints.bend.compliance")?;
+        bend_colour_ends = reader.scalars::<u32>("constraints.bend.colourEnds")?;
+    }
+    let (mut max_distance_particle, mut max_distance_m) = (Vec::new(), Vec::new());
+    if group_present(&reader, &["maxDistance.particle", "maxDistance.radius"])? {
+        max_distance_particle = reader.scalars::<u32>("maxDistance.particle")?;
+        max_distance_m = reader.scalars::<f32>("maxDistance.radius")?;
+    }
+    let mut backstop_particle = Vec::new();
+    let mut backstop_offset_m = Vec::new();
+    let mut backstop = None;
+    if group_present(
+        &reader,
+        &[
+            "backstop.particle",
+            "backstop.position",
+            "backstop.normal",
+            "backstop.offset",
+            "backstop.joints",
+            "backstop.weights",
+        ],
+    )? {
+        backstop_particle = reader.scalars::<u32>("backstop.particle")?;
+        backstop_offset_m = reader.scalars::<f32>("backstop.offset")?;
+        backstop = Some(BackstopSkin {
+            position: reader.rows("backstop.position")?,
+            normal: reader.rows("backstop.normal")?,
+            joints: reader.rows("backstop.joints")?,
+            weights: reader.rows("backstop.weights")?,
+        });
+    }
+    let mut sim_rows = Vec::new();
+    if group_present(
+        &reader,
+        &[
+            "backstop.sim.row",
+            "backstop.sim.cloth",
+            "backstop.sim.triangle",
+            "backstop.sim.weights",
+            "backstop.sim.standoff",
+        ],
+    )? {
+        let row = reader.scalars::<u32>("backstop.sim.row")?;
+        let cloth = reader.scalars::<u32>("backstop.sim.cloth")?;
+        let triangle = reader.scalars::<u32>("backstop.sim.triangle")?;
+        let weights = reader.rows::<f32, 3>("backstop.sim.weights")?;
+        let standoff = reader.scalars::<f32>("backstop.sim.standoff")?;
+        disagree(
+            name,
+            &[
+                ("backstop.sim.row", row.len()),
+                ("backstop.sim.cloth", cloth.len()),
+                ("backstop.sim.triangle", triangle.len()),
+                ("backstop.sim.weights", weights.len()),
+                ("backstop.sim.standoff", standoff.len()),
+            ],
+        )?;
+        for i in 0..row.len() {
+            sim_rows.push(SimRow {
+                row: row[i],
+                cloth: cloth[i],
+                triangle: triangle[i],
+                weights: weights[i],
+                standoff: standoff[i],
+            });
+        }
+    }
+    let mut capsules = Vec::new();
+    let mut capsule_radius_m = Vec::new();
+    if group_present(
+        &reader,
+        &[
+            "colliders.capsules.joint",
+            "colliders.capsules.a",
+            "colliders.capsules.b",
+            "colliders.capsules.radius",
+        ],
+    )? {
+        let joint = reader.scalars::<u16>("colliders.capsules.joint")?;
+        let a = reader.rows::<f32, 3>("colliders.capsules.a")?;
+        let b = reader.rows::<f32, 3>("colliders.capsules.b")?;
+        capsule_radius_m = reader.scalars::<f32>("colliders.capsules.radius")?;
+        disagree(
+            name,
+            &[
+                ("colliders.capsules.joint", joint.len()),
+                ("colliders.capsules.a", a.len()),
+                ("colliders.capsules.b", b.len()),
+                ("colliders.capsules.radius", capsule_radius_m.len()),
+            ],
+        )?;
+        capsules = (0..joint.len()).map(|i| CapsuleSkin { joint: joint[i], a: a[i], b: b[i] }).collect();
+    }
+    let mut spheres = Vec::new();
+    let mut sphere_radius_m = Vec::new();
+    if group_present(
+        &reader,
+        &["colliders.spheres.joint", "colliders.spheres.centre", "colliders.spheres.radius"],
+    )? {
+        let joint = reader.scalars::<u16>("colliders.spheres.joint")?;
+        let centre = reader.rows::<f32, 3>("colliders.spheres.centre")?;
+        sphere_radius_m = reader.scalars::<f32>("colliders.spheres.radius")?;
+        disagree(
+            name,
+            &[
+                ("colliders.spheres.joint", joint.len()),
+                ("colliders.spheres.centre", centre.len()),
+                ("colliders.spheres.radius", sphere_radius_m.len()),
+            ],
+        )?;
+        spheres = (0..joint.len()).map(|i| SphereSkin { joint: joint[i], centre: centre[i] }).collect();
+    }
+
+    // The checks of the writer's `check_cloths`, in its order.
+    if let Some(count) = json.get("particles").and_then(|p| p.get("count")).and_then(|c| c.as_u64())
+        && count as usize != rest.len()
+    {
+        return Err(refuse(
+            name,
+            ExportRule::RowsDisagree,
+            "particles.count differs from the rows of particles.rest",
+        ));
+    }
+    let n = rest.len();
+    for (field, values) in [
+        ("particles.rest", flat3(&rest).collect::<Vec<_>>()),
+        ("particles.inverseMass", inverse_mass.clone()),
+        ("particles.pinWeights", flat4(&pin_weights).collect()),
+        ("constraints.distance.restLength", distance_rest_m.clone()),
+        ("constraints.distance.compliance", distance_compliance.clone()),
+        ("constraints.tether.maxLength", tether_length_m.clone()),
+        ("binding.barycentric", flat3(&binding.barycentric).collect()),
+        ("binding.offset", binding.offset.clone()),
+        ("constraints.bend.weights", flat4(&bend_k).collect()),
+        ("constraints.bend.restResidual", flat3(&bend_rest_m).collect()),
+        ("constraints.bend.compliance", bend_compliance.clone()),
+        ("maxDistance.radius", max_distance_m.clone()),
+        ("backstop.offset", backstop_offset_m.clone()),
+        ("colliders.capsules.radius", capsule_radius_m.clone()),
+        ("colliders.spheres.radius", sphere_radius_m.clone()),
+    ] {
+        finite(name, field, values)?;
+    }
+    if let Some(s) = &settled {
+        finite(name, "particles.settled", flat3(s))?;
+    }
+    if let Some(b) = &backstop {
+        finite(name, "backstop.position", flat3(&b.position))?;
+        finite(name, "backstop.normal", flat3(&b.normal))?;
+        finite(name, "backstop.weights", flat4(&b.weights))?;
+    }
+    for r in &sim_rows {
+        finite(name, "backstop.sim", r.weights.into_iter().chain([r.standoff]))?;
+    }
+    for c in &capsules {
+        finite(name, "colliders.capsules", c.a.into_iter().chain(c.b))?;
+    }
+    for s in &spheres {
+        finite(name, "colliders.spheres.centre", s.centre)?;
+    }
+    disagree(
+        name,
+        &[
+            ("particles.rest", n),
+            ("particles.inverseMass", inverse_mass.len()),
+            ("particles.pinJoints", pin_joints.len()),
+            ("particles.pinWeights", pin_weights.len()),
+        ],
+    )?;
+    if settled.as_ref().is_some_and(|s| s.len() != n) {
+        return Err(refuse(
+            name,
+            ExportRule::RowsDisagree,
+            "particles.settled differs in length from particles.rest",
+        ));
+    }
+    disagree(
+        name,
+        &[
+            ("constraints.distance.pairs", distance_pairs.len()),
+            ("constraints.distance.restLength", distance_rest_m.len()),
+            ("constraints.distance.compliance", distance_compliance.len()),
+        ],
+    )?;
+    disagree(
+        name,
+        &[
+            ("constraints.tether.particle", tether_particle.len()),
+            ("constraints.tether.anchor", tether_anchor.len()),
+            ("constraints.tether.maxLength", tether_length_m.len()),
+        ],
+    )?;
+    disagree(
+        name,
+        &[
+            ("binding.particle", binding.particle.len()),
+            ("binding.triangle", binding.triangle.len()),
+            ("binding.barycentric", binding.barycentric.len()),
+            ("binding.offset", binding.offset.len()),
+        ],
+    )?;
+    disagree(
+        name,
+        &[
+            ("constraints.bend.ids", bend_ids.len()),
+            ("constraints.bend.weights", bend_k.len()),
+            ("constraints.bend.restResidual", bend_rest_m.len()),
+            ("constraints.bend.compliance", bend_compliance.len()),
+        ],
+    )?;
+    disagree(
+        name,
+        &[
+            ("maxDistance.particle", max_distance_particle.len()),
+            ("maxDistance.radius", max_distance_m.len()),
+        ],
+    )?;
+    if let Some(b) = &backstop {
+        disagree(
+            name,
+            &[
+                ("backstop.particle", backstop_particle.len()),
+                ("backstop.position", b.position.len()),
+                ("backstop.normal", b.normal.len()),
+                ("backstop.offset", backstop_offset_m.len()),
+                ("backstop.joints", b.joints.len()),
+                ("backstop.weights", b.weights.len()),
+            ],
+        )?;
+    }
+    if n > MAX_PARTICLES_PER_CLOTH {
+        return Err(refuse(
+            name,
+            ExportRule::TooManyParticles,
+            format!("{n} particles, at most {MAX_PARTICLES_PER_CLOTH}"),
+        ));
+    }
+    let distance = distance_pairs.len();
+    if distance > MAX_DISTANCE_CONSTRAINTS_PER_CLOTH {
+        return Err(refuse(
+            name,
+            ExportRule::TooManyDistanceConstraints,
+            format!("{distance} distance constraints, at most {MAX_DISTANCE_CONSTRAINTS_PER_CLOTH}"),
+        ));
+    }
+    let stencils = bend_ids.len();
+    if stencils > MAX_BEND_STENCILS_PER_CLOTH {
+        return Err(refuse(
+            name,
+            ExportRule::TooManyBendStencils,
+            format!("{stencils} bend stencils, at most {MAX_BEND_STENCILS_PER_CLOTH}"),
+        ));
+    }
+    if capsules.len() > MAX_CAPSULES_PER_CLOTH {
+        return Err(refuse(
+            name,
+            ExportRule::TooManyCapsules,
+            format!("{} capsules, at most {MAX_CAPSULES_PER_CLOTH}", capsules.len()),
+        ));
+    }
+    if inverse_mass.iter().any(|&w| w < 0.0) {
+        return Err(refuse(name, ExportRule::NegativeInverseMass, "an inverse mass is below 0"));
+    }
+    if distance_rest_m.iter().any(|&l| l < 0.0) {
+        return Err(refuse(
+            name,
+            ExportRule::NegativeRestLength,
+            "constraints.distance.restLength holds a negative length",
+        ));
+    }
+    let Some(joints) = skin_joints(skin) else {
+        return Err(refuse(
+            name,
+            ExportRule::ClothNamesNoSkin,
+            format!("skin {skin} is not one of the file's skins"),
+        ));
+    };
+    joints_in(name, "particles.pinJoints", skin, pin_joints.iter().flatten().copied(), joints)?;
+    if let Some(b) = &backstop {
+        joints_in(name, "backstop.joints", skin, b.joints.iter().flatten().copied(), joints)?;
+    }
+    joints_in(name, "colliders.capsules.joint", skin, capsules.iter().map(|c| c.joint), joints)?;
+    joints_in(name, "colliders.spheres.joint", skin, spheres.iter().map(|s| s.joint), joints)?;
+    index_in(name, "constraints.distance.pairs", distance_pairs.iter().flatten().copied(), n, false)?;
+    index_in(name, "constraints.bend.ids", bend_ids.iter().flatten().copied(), n, false)?;
+    index_in(name, "constraints.tether.particle", tether_particle.iter().copied(), n, false)?;
+    index_in(name, "constraints.tether.anchor", tether_anchor.iter().copied(), n, false)?;
+    index_in(name, "maxDistance.particle", max_distance_particle.iter().copied(), n, false)?;
+    index_in(name, "backstop.particle", backstop_particle.iter().copied(), n, false)?;
+    index_in(name, "triangles", triangles.iter().flatten().copied(), n, false)?;
+    index_in(name, "binding.particle", binding.particle.iter().copied(), n, true)?;
+    index_in(name, "binding.triangle", binding.triangle.iter().copied(), triangles.len(), true)?;
+    colour_ends(name, "constraints.distance.colourEnds", &distance_colour_ends, distance)?;
+    if !bend_colour_ends.is_empty() || stencils > 0 {
+        colour_ends(name, "constraints.bend.colourEnds", &bend_colour_ends, stencils)?;
+    }
+    let free = inverse_mass.iter().filter(|&&w| w > 0.0).count();
+    if tether_particle.len() != free {
+        return Err(refuse(
+            name,
+            ExportRule::RowsNotOnePerFreeParticle,
+            format!("{} tethers for {free} free particles", tether_particle.len()),
+        ));
+    }
+    for (field, rows) in
+        [("maxDistance.particle", &max_distance_particle), ("backstop.particle", &backstop_particle)]
+    {
+        if !rows.is_empty() && rows.len() != free {
+            return Err(refuse(
+                name,
+                ExportRule::RowsNotOnePerFreeParticle,
+                format!("{field} has {} rows for {free} free particles", rows.len()),
+            ));
+        }
+    }
+    if !sim_rows.is_empty() {
+        if backstop.is_none() {
+            return Err(refuse(
+                name,
+                ExportRule::MissingAccessor,
+                "backstop.sim names rows of a backstop the cloth does not have",
+            ));
+        }
+        index_in(name, "backstop.sim.row", sim_rows.iter().map(|r| r.row), backstop_particle.len(), false)?;
+        if let Some(inner) = sim_rows.iter().map(|r| r.cloth).filter(|&c| c as usize >= position).max() {
+            return Err(refuse(
+                name,
+                ExportRule::BackstopClothNotInner,
+                format!("backstop.sim.cloth names {inner}, and this cloth is {position}"),
+            ));
+        }
+        let mut below: Vec<u32> = sim_rows.iter().map(|r| r.cloth).collect();
+        below.sort_unstable();
+        below.dedup();
+        if below.len() > MAX_LAYERS_BELOW_CLOTH {
+            return Err(refuse(
+                name,
+                ExportRule::TooManyLayersBelow,
+                format!("{} cloths below, at most {MAX_LAYERS_BELOW_CLOTH}", below.len()),
+            ));
+        }
+    }
+
+    let rig = RigArrays {
+        name: name.to_owned(),
+        damping_per_s: solver.damping_per_s,
+        gravity_mps2: solver.gravity,
+        rest,
+        inverse_mass,
+        distance_pairs,
+        distance_rest_m,
+        distance_compliance,
+        distance_colour_ends,
+        bend_ids,
+        bend_k,
+        bend_rest_m,
+        bend_compliance,
+        bend_colour_ends,
+        tether_particle,
+        tether_anchor,
+        tether_length_m,
+        max_distance_particle,
+        max_distance_m,
+        backstop_particle,
+        backstop_offset_m,
+        capsule_radius_m,
+        sphere_radius_m,
+    };
+    let cloth = FileCloth {
+        name: name.to_owned(),
+        node,
+        layer,
+        skin,
+        rig,
+        settled,
+        pin_joints,
+        pin_weights,
+        triangles,
+        backstop,
+        sim_rows,
+        capsules,
+        spheres,
+        binding,
+    };
+    Ok((cloth, n, joints))
+}
+
+/// Reads the extension from a loaded glTF: `Ok(None)` if the file does not carry it, the cloths if it does, and
+/// the first rule it breaks if it is malformed. The GLB's BIN chunk must hold every accessor.
+pub fn read(gltf: &gltf::Gltf) -> Result<Option<ClothFile>, ExportError> {
+    let Some(body) = gltf.extension_value(EXTENSION) else { return Ok(None) };
+    if gltf.document.extensions_required().any(|name| name == EXTENSION) {
+        return Err(refuse(
+            "file",
+            ExportRule::ExtensionRequiredNotUsed,
+            format!("{EXTENSION} is in extensionsRequired; it is only ever used"),
+        ));
+    }
+    let version = body.get("specVersion").and_then(|v| v.as_str());
+    if version != Some(SPEC_VERSION) {
+        return Err(refuse(
+            "file",
+            ExportRule::UnknownSpecVersion,
+            format!("specVersion {version:?}, this reads {SPEC_VERSION:?}"),
+        ));
+    }
+    let malformed = |detail: &str| refuse("file", ExportRule::Malformed, detail.to_owned());
+    let step = body.get("solver").ok_or_else(|| malformed("solver is missing"))?;
+    let number = |key: &str| {
+        step.get(key)
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| malformed(&format!("solver.{key} is missing or not a number")))
+    };
+    let (hz, per_frame, iterations) =
+        (number("substepHz")?, number("substepsPerFrame")?, number("iterationsPerSubstep")?);
+    if (hz, per_frame, iterations)
+        != (SUBSTEP_HZ as f64, SUBSTEPS_PER_FRAME as f64, ITERATIONS_PER_SUBSTEP as f64)
+    {
+        return Err(refuse(
+            "file",
+            ExportRule::SolverIsNotTheReferenceStep,
+            format!(
+                "{step}: the reference steps {SUBSTEPS_PER_FRAME} substeps at {SUBSTEP_HZ} Hz, one pass each"
+            ),
+        ));
+    }
+    let gravity = step
+        .get("gravity")
+        .and_then(|g| g.as_array())
+        .filter(|g| g.len() == 3)
+        .and_then(|g| Some([g[0].as_f64()? as f32, g[1].as_f64()? as f32, g[2].as_f64()? as f32]))
+        .ok_or_else(|| malformed("solver.gravity is not three numbers"))?;
+    let damping_per_s = number("dampingPerS")? as f32;
+    if !(gravity.iter().all(|g| g.is_finite()) && damping_per_s.is_finite()) {
+        return Err(refuse(
+            "file",
+            ExportRule::NonFinite,
+            "the solver's gravity or damping is not a finite number",
+        ));
+    }
+    let solver = Solver { gravity, damping_per_s };
+    let entries = body
+        .get("cloths")
+        .and_then(|c| c.as_array())
+        .ok_or_else(|| malformed("cloths is missing or not a list"))?;
+    if entries.len() > MAX_CLOTHS_PER_FILE {
+        return Err(refuse(
+            "file",
+            ExportRule::TooManyCloths,
+            format!("{} cloths, at most {MAX_CLOTHS_PER_FILE}", entries.len()),
+        ));
+    }
+    let skin_joint_counts = |skin: usize| gltf.document.skins().nth(skin).map(|s| s.joints().count());
+    let mut cloths = Vec::with_capacity(entries.len());
+    let mut particles = 0;
+    for (position, entry) in entries.iter().enumerate() {
+        let (cloth, n, _) = read_cloth(gltf, entry, position, solver, &skin_joint_counts)?;
+        particles += n;
+        cloths.push(cloth);
+    }
+    if particles > MAX_PARTICLES_PER_CHARACTER {
+        return Err(refuse(
+            "file",
+            ExportRule::TooManyParticlesInCharacter,
+            format!(
+                "{particles} particles over {} cloths, at most {MAX_PARTICLES_PER_CHARACTER}",
+                cloths.len()
+            ),
+        ));
+    }
+    // A backstop row reads a triangle of a cloth below: it must be one the cloth has.
+    for cloth in &cloths {
+        for row in &cloth.sim_rows {
+            let below = &cloths[row.cloth as usize];
+            if row.triangle as usize >= below.triangles.len() {
+                return Err(refuse(
+                    &cloth.name,
+                    ExportRule::IndexOutsideItsArray,
+                    format!(
+                        "backstop.sim.triangle names {}, and cloth {} has {} triangles",
+                        row.triangle,
+                        row.cloth,
+                        below.triangles.len()
+                    ),
+                ));
+            }
+        }
+    }
+    for cloth in &cloths {
+        check_garment(gltf, cloth)?;
+        check_unit_scale(gltf, cloth.skin, &cloth.name)?;
+    }
+    Ok(Some(ClothFile { solver, cloths }))
+}
+
+/// The cloth's node must be a mesh of one primitive, skinned by the cloth's skin, with a binding row for each of its
+/// vertices.
+fn check_garment(gltf: &gltf::Gltf, cloth: &FileCloth) -> Result<(), ExportError> {
+    let mismatch = |detail: String| refuse(&cloth.name, ExportRule::GarmentMismatch, detail);
+    let Some(node) = gltf.document.nodes().nth(cloth.node) else {
+        return Err(mismatch(format!("node {} is not one of the file's nodes", cloth.node)));
+    };
+    let Some(mesh) = node.mesh() else {
+        return Err(mismatch(format!("node {} has no mesh", cloth.node)));
+    };
+    if mesh.primitives().count() != 1 {
+        return Err(mismatch(format!(
+            "node {}'s mesh has {} primitives, a garment has 1",
+            cloth.node,
+            mesh.primitives().count()
+        )));
+    }
+    if node.skin().map(|s| s.index()) != Some(cloth.skin) {
+        return Err(mismatch(format!(
+            "node {} is skinned by {:?}, the cloth names skin {}",
+            cloth.node,
+            node.skin().map(|s| s.index()),
+            cloth.skin
+        )));
+    }
+    let vertices =
+        mesh.primitives().next().and_then(|p| p.get(&gltf::Semantic::Positions)).map(|a| a.count());
+    if vertices != Some(cloth.binding.particle.len()) {
+        return Err(mismatch(format!(
+            "the mesh has {vertices:?} vertices, the binding has {} rows",
+            cloth.binding.particle.len()
+        )));
+    }
+    Ok(())
+}
+
+type Mat4 = [[f32; 4]; 4];
+
+const IDENTITY: Mat4 =
+    [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+fn mat_mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut out = [[0.0_f32; 4]; 4];
+    for (c, column) in out.iter_mut().enumerate() {
+        for (r, cell) in column.iter_mut().enumerate() {
+            *cell = (0..4).map(|k| a[k][r] * b[c][k]).sum();
+        }
+    }
+    out
+}
+
+/// The skin's inverse bind matrices as columns, one per joint (the identity where the skin gives none).
+pub fn inverse_binds(gltf: &gltf::Gltf, skin: usize, cloth: &str) -> Result<Vec<Mat4>, ExportError> {
+    let Some(described) = gltf.document.skins().nth(skin) else {
+        return Err(refuse(
+            cloth,
+            ExportRule::ClothNamesNoSkin,
+            format!("skin {skin} is not one of the file's skins"),
+        ));
+    };
+    let joints = described.joints().count();
+    match described.inverse_bind_matrices() {
+        None => Ok(vec![IDENTITY; joints]),
+        Some(accessor) => Blob { gltf }.matrices(cloth, accessor.index()),
+    }
+}
+
+impl Blob<'_> {
+    fn matrices(&self, cloth: &str, index: usize) -> Result<Vec<Mat4>, ExportError> {
+        let Some(accessor) = self.gltf.document.accessors().nth(index) else {
+            return Err(refuse(
+                cloth,
+                ExportRule::MissingAccessor,
+                format!("inverseBindMatrices: accessor {index} does not exist"),
+            ));
+        };
+        if accessor.data_type() != DataType::F32 || accessor.dimensions() != Dimensions::Mat4 {
+            return Err(refuse(
+                cloth,
+                ExportRule::AccessorTypeMismatch,
+                format!("inverseBindMatrices: accessor {index} is not MAT4 of F32"),
+            ));
+        }
+        let Some(view) = accessor.view() else {
+            return Err(refuse(
+                cloth,
+                ExportRule::AccessorIsSparseOrStrided,
+                "inverseBindMatrices has no buffer view",
+            ));
+        };
+        let (Source::Bin, Some(blob)) = (view.buffer().source(), self.gltf.blob.as_deref()) else {
+            return Err(refuse(
+                cloth,
+                ExportRule::AccessorNotInTheGlbChunk,
+                "inverseBindMatrices is not in the GLB's BIN chunk",
+            ));
+        };
+        let start = view.offset() + accessor.offset();
+        let need = accessor.count() * 64;
+        if start + need > blob.len() || view.stride().is_some() {
+            return Err(refuse(
+                cloth,
+                ExportRule::AccessorNotInTheGlbChunk,
+                "inverseBindMatrices runs past the BIN chunk or is strided",
+            ));
+        }
+        Ok(blob[start..start + need]
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .map(|m| core::array::from_fn(|c| core::array::from_fn(|r| f32::from_le(&m[(c * 4 + r) * 4..]))))
+            .collect())
+    }
+}
+
+fn local_matrix(node: &gltf::Node<'_>) -> Mat4 {
+    node.transform().matrix()
+}
+
+/// The world matrix of a node from the local matrices of itself and its ancestors.
+fn world_of(gltf: &gltf::Gltf, parents: &[Option<usize>], index: usize) -> Mat4 {
+    let nodes: Vec<gltf::Node<'_>> = gltf.document.nodes().collect();
+    let mut matrix = local_matrix(&nodes[index]);
+    let mut at = index;
+    while let Some(parent) = parents[at] {
+        matrix = mat_mul(&local_matrix(&nodes[parent]), &matrix);
+        at = parent;
+    }
+    matrix
+}
+
+/// Refuses a skin whose skinning matrices (`world(joint) * inverseBind`) carry a scale, by name. A column that is
+/// not 1 long to [`SCALE_TOL`] is a scale; the writer holds the singular values to the same tolerance.
+fn check_unit_scale(gltf: &gltf::Gltf, skin: usize, cloth: &str) -> Result<(), ExportError> {
+    let nodes: Vec<gltf::Node<'_>> = gltf.document.nodes().collect();
+    let mut parents = vec![None; nodes.len()];
+    for node in &nodes {
+        for child in node.children() {
+            parents[child.index()] = Some(node.index());
+        }
+    }
+    let inverse = inverse_binds(gltf, skin, cloth)?;
+    let Some(described) = gltf.document.skins().nth(skin) else { return Ok(()) };
+    for (slot, joint) in described.joints().enumerate() {
+        let skinning = mat_mul(&world_of(gltf, &parents, joint.index()), &inverse[slot]);
+        let scales: [f32; 3] = core::array::from_fn(|c| {
+            let col = skinning[c];
+            ((col[0] * col[0] + col[1] * col[1]) + col[2] * col[2]).sqrt()
+        });
+        if scales.iter().any(|s| (s - 1.0).abs() > SCALE_TOL) {
+            return Err(refuse(
+                cloth,
+                ExportRule::SkinningMatrixNotUnitScale,
+                format!(
+                    "joint node {} ({:?}) of skin {skin} skins with column lengths {scales:?}, not 1 within {SCALE_TOL}",
+                    joint.index(),
+                    joint.name().unwrap_or("")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
