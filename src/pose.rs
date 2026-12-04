@@ -3,6 +3,9 @@
 //! The reference's pose layer (skinning the pins, the backstop and the colliders by the joint transforms)
 //! produces these at the two ends of a frame; the step interpolates between them. [`crate::skin::pose_layer`] is
 //! that layer.
+//!
+//! A backstop row reads a triangle: the skin's, posed by [`crate::skin::pose_layer`], or an inner cloth's, read
+//! by [`crate::stack::ClothStack`]. [`triangle_plane`] makes the plane of either, one function for both.
 
 use crate::real::Real;
 use crate::rig::Rig;
@@ -13,7 +16,8 @@ use core::fmt;
 pub struct Pose<T> {
     /// Where every particle's skinned rest position is now, `N`. A pin's value is its position.
     pub target: Vec<[T; 3]>,
-    /// The surface point behind each backstop row, `K`.
+    /// The surface point behind each backstop row, `K`. A row that reads a cloth below holds what the stack puts
+    /// there; the pose layer leaves it alone.
     pub backstop_position: Vec<[T; 3]>,
     /// Its normal, `K`. Unit length at a pose (the interpolated one is not exactly).
     pub backstop_normal: Vec<[T; 3]>,
@@ -23,6 +27,34 @@ pub struct Pose<T> {
     pub capsule_b: Vec<[T; 3]>,
     /// The centre of each sphere, `P`.
     pub sphere_centre: Vec<[T; 3]>,
+}
+
+/// The plane over the triangle `a`, `b`, `c`: the point of the triangle at the barycentric weights `share`, moved
+/// `standoff` out along the triangle's unit normal (in the winding `a`, `b`, `c`), and that normal. `None` for a
+/// triangle of no area, which has no normal.
+///
+/// This is `golem_blender.dressing.xpbd.pose.triangle_plane`, written in the same order.
+#[inline]
+pub fn triangle_plane<T: Real>(
+    a: [T; 3],
+    b: [T; 3],
+    c: [T; 3],
+    share: [T; 3],
+    standoff: T,
+) -> Option<([T; 3], [T; 3])> {
+    let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+    let length = ((n[0] * n[0] + n[1] * n[1]) + n[2] * n[2]).sqrt();
+    if length > T::ZERO {
+        let normal = [n[0] / length, n[1] / length, n[2] / length];
+        let point = core::array::from_fn(|k| {
+            ((share[0] * a[k] + share[1] * b[k]) + share[2] * c[k]) + standoff * normal[k]
+        });
+        Some((point, normal))
+    } else {
+        None
+    }
 }
 
 /// A pose that does not fit the rig, or a value the step cannot use.

@@ -17,6 +17,9 @@ fn fixture(name: &str) -> bevy_drape::export::ClothFile {
 }
 
 const JOINTS: usize = 22;
+/// A normal recomputed from corners that a move of 2 has pushed to coordinates of ulp 2.4e-7 is good to that over an
+/// edge of a centimetre, which is how short the fixture's are: 2.4e-7 / 1e-2, times a few. Measured, 2.6e-5.
+const NORMAL_TOL: f32 = 1.0e-4;
 const IDENTITY: Skinning = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
 
 /// A quarter turn about +y then a move: `p -> (z, y, -x) + t`.
@@ -28,21 +31,35 @@ fn near(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
     (0..3).all(|k| (a[k] - b[k]).abs() <= tol)
 }
 
+/// The plane over a triangle, written with glam and apart from the crate: the point of the triangle at `share`
+/// moved `standoff` along its unit normal, and that normal.
+fn plane(corners: [Vec3; 3], share: [f32; 3], standoff: f32) -> (Vec3, Vec3) {
+    let normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]).normalize();
+    (corners[0] * share[0] + corners[1] * share[1] + corners[2] * share[2] + normal * standoff, normal)
+}
+
+/// The plane of skin row `k` of the cloth's backstop with every vertex at `at(vertex)`.
+fn skin_plane(b: &bevy_drape::export::BackstopSkin, k: usize, at: impl Fn(usize) -> Vec3) -> (Vec3, Vec3) {
+    plane(b.corner[k].map(|v| at(v as usize)), b.share[k], b.standoff[k])
+}
+
 #[test]
 fn the_rest_pose_leaves_everything_where_it_was() {
     let cloth = fixture("cape.glb").cloths.remove(0);
     let rig = Rig::new(cloth.rig.clone()).unwrap();
     let mut pose = Pose::zeros(&rig);
-    pose_layer(&cloth, &rig.arrays().rest, &[IDENTITY; JOINTS], &mut pose).unwrap();
+    pose_layer(&cloth, &rig.arrays().rest, &[IDENTITY; JOINTS], &mut Vec::new(), &mut pose).unwrap();
     // Skin weights sum to 1 to a few ulps: the blend of identity matrices is the point.
     for (target, rest) in pose.target.iter().zip(&rig.arrays().rest) {
         assert!(near(*target, *rest, 1.0e-6), "{target:?} vs {rest:?}");
     }
     let b = cloth.backstop.as_ref().unwrap();
-    for (p, q) in pose.backstop_position.iter().zip(&b.position) {
-        assert!(near(*p, *q, 1.0e-6));
-    }
-    for n in &pose.backstop_normal {
+    assert_eq!(b.rows.len(), pose.backstop_position.len(), "the cape has no row that reads another cloth");
+    for (k, &row) in b.rows.iter().enumerate() {
+        let (point, normal) = skin_plane(b, k, |v| Vec3::from_array(b.position[v]));
+        assert!(near(pose.backstop_position[row as usize], point.to_array(), 1.0e-5));
+        assert!(near(pose.backstop_normal[row as usize], normal.to_array(), 1.0e-5));
+        let n = pose.backstop_normal[row as usize];
         assert!(
             ((n[0] * n[0] + n[1] * n[1]) + n[2] * n[2] - 1.0).abs() < 1.0e-6,
             "a backstop normal is unit"
@@ -65,16 +82,18 @@ fn a_rigid_motion_of_every_joint_moves_every_output_the_same_way() {
     let t = [0.5, -0.25, 2.0];
     let m = quarter_turn(t);
     let mut pose = Pose::zeros(&rig);
-    pose_layer(&cloth, &rig.arrays().rest, &[m; JOINTS], &mut pose).unwrap();
+    pose_layer(&cloth, &rig.arrays().rest, &[m; JOINTS], &mut Vec::new(), &mut pose).unwrap();
     let moved = |p: [f32; 3]| [p[2] + t[0], p[1] + t[1], -p[0] + t[2]];
     for (target, rest) in pose.target.iter().zip(&rig.arrays().rest) {
         assert!(near(*target, moved(*rest), 1.0e-5));
     }
     let b = cloth.backstop.as_ref().unwrap();
-    for (i, (p, n)) in b.position.iter().zip(&b.normal).enumerate() {
-        assert!(near(pose.backstop_position[i], moved(*p), 1.0e-5));
+    for (k, &row) in b.rows.iter().enumerate() {
+        let (point, normal) = skin_plane(b, k, |v| Vec3::from_array(b.position[v]));
+        assert!(near(pose.backstop_position[row as usize], moved(point.to_array()), 1.0e-5));
         // A direction turns and does not move.
-        assert!(near(pose.backstop_normal[i], [n[2], n[1], -n[0]], 1.0e-5));
+        let n = normal.to_array();
+        assert!(near(pose.backstop_normal[row as usize], [n[2], n[1], -n[0]], NORMAL_TOL));
     }
     for (i, c) in cloth.capsules.iter().enumerate() {
         assert!(near(pose.capsule_a[i], moved(c.a), 1.0e-5) && near(pose.capsule_b[i], moved(c.b), 1.0e-5));
@@ -88,7 +107,20 @@ fn matrices_that_do_not_make_a_pose_are_refused() {
     let mut pose = Pose::zeros(&rig);
     let mut mats = [IDENTITY; JOINTS];
     mats[3][1][1] = f32::NAN;
-    assert!(pose_layer(&cloth, &rig.arrays().rest, &mats, &mut pose).is_err());
+    assert!(pose_layer(&cloth, &rig.arrays().rest, &mats, &mut Vec::new(), &mut pose).is_err());
+}
+
+#[test]
+fn a_backstop_triangle_that_has_no_area_in_a_pose_is_refused_by_cloth_and_row() {
+    let mut cloth = fixture("cape.glb").cloths.remove(0);
+    let rig = Rig::new(cloth.rig.clone()).unwrap();
+    let mut pose = Pose::zeros(&rig);
+    let b = cloth.backstop.as_mut().unwrap();
+    let row = b.rows[0];
+    b.corner[0] = [b.corner[0][0]; 3];
+    let error =
+        pose_layer(&cloth, &rig.arrays().rest, &[IDENTITY; JOINTS], &mut Vec::new(), &mut pose).unwrap_err();
+    assert!(error.detail.contains(&format!("backstop row {row}")) && error.detail.contains("zero area"));
 }
 
 #[test]
@@ -109,9 +141,27 @@ fn a_stack_steps_the_same_bits_every_time() {
     assert!(a.iter().flatten().flatten().all(|v| v.is_finite()));
 }
 
+/// Cuts the rows of `cloth` that read a cloth below: each is put on the skin triangle of the nearest of the cloth's
+/// own skin rows (by rest position of their particles), so that the cloth keeps a surface where it read another cloth.
+fn cut_rows(cloth: &mut bevy_drape::export::FileCloth) {
+    let b = cloth.backstop.as_mut().unwrap();
+    let at = |row: u32| Vec3::from_array(cloth.rig.rest[cloth.rig.backstop_particle[row as usize] as usize]);
+    for read in core::mem::take(&mut cloth.sim_rows) {
+        let donor = (0..b.rows.len())
+            .min_by(|&i, &j| {
+                at(b.rows[i]).distance(at(read.row)).total_cmp(&at(b.rows[j]).distance(at(read.row)))
+            })
+            .unwrap();
+        b.rows.push(read.row);
+        b.corner.push(b.corner[donor]);
+        b.share.push(b.share[donor]);
+        b.standoff.push(b.standoff[donor]);
+    }
+}
+
 /// How many of the cape's rows that read the skirt have the cape's particle behind the skirt triangle they read,
 /// after a second with the skirt's skin moved 3 cm along x and the cape's left where it was (`read_the_skirt`: the
-/// cape's rows keep reading the skirt; else they are cut and the cape keeps the surface its own skin gave it).
+/// cape's rows keep reading the skirt; else they are cut and the cape keeps a surface its own skin gave it).
 fn behind_the_skirt(read_the_skirt: bool) -> (usize, usize) {
     let file = fixture("skirt_cape.glb");
     let still = [IDENTITY; JOINTS];
@@ -119,7 +169,7 @@ fn behind_the_skirt(read_the_skirt: bool) -> (usize, usize) {
     moved.iter_mut().for_each(|m| m[0][3] = 0.03);
     let mut cloths = file.cloths.clone();
     if !read_the_skirt {
-        cloths[1].sim_rows.clear();
+        cut_rows(&mut cloths[1]);
     }
     let mut stack = ClothStack::new(cloths).unwrap();
     let both: [&[Skinning]; 2] = [&moved, &still];
@@ -303,8 +353,14 @@ fn blend(m: &[Mat4], joints: &[u32], weights: &[f32], p: Vec3) -> Vec3 {
     (0..4).map(|k| m[joints[k] as usize].transform_point3(p) * weights[k]).fold(Vec3::ZERO, |a, b| a + b)
 }
 
-/// A backstop row: its index, position and normal in the rest pose, joints and weights.
-type StopRow = (usize, Vec3, Vec3, Vec<u32>, Vec<f32>);
+/// A backstop row on the skin: its index, its triangle's three vertices (bind-pose position, joints and weights)
+/// and its share of the triangle and standoff.
+struct StopRow {
+    row: usize,
+    corners: [(Vec3, Vec<u32>, Vec<f32>); 3],
+    share: [f32; 3],
+    standoff: f32,
+}
 
 /// One cloth's points the pose layer places or the CPU skins: the pins, and the vertices bound to nothing.
 struct Cloth {
@@ -314,7 +370,7 @@ struct Cloth {
     skinned: Vec<(usize, Vec3, Vec<u32>, Vec<f32>)>,
     /// Capsule joint (a slot of the skin) and its two end points.
     capsules: Vec<(usize, Vec3, Vec3)>,
-    /// Backstop rows the body carries (the ones that read no other cloth): row, position, normal, joints, weights.
+    /// Backstop rows the body carries (the ones that read no other cloth).
     backstop: Vec<StopRow>,
 }
 
@@ -360,19 +416,26 @@ fn cloth_points(glb: &Glb, cloth: usize) -> Cloth {
     let (capsule_joint, a, b) = (glb.ints(at(&capsule["joint"])), vec3s(&capsule["a"]), vec3s(&capsule["b"]));
     let capsules = (0..capsule_joint.len()).map(|c| (capsule_joint[c] as usize, a[c], b[c])).collect();
     let stop = &ext["backstop"];
-    let (position, normal) = (vec3s(&stop["position"]), vec3s(&stop["normal"]));
-    let (stop_joints, stop_weights) = (glb.ints(at(&stop["joints"])), glb.floats(at(&stop["weights"])));
-    let reads: Vec<u32> = stop.get("sim").map_or(vec![], |sim| glb.ints(at(&sim["row"])));
-    let backstop = (0..position.len())
-        .filter(|row| !reads.contains(&(*row as u32)))
-        .map(|row| {
-            (
-                row,
-                position[row],
-                normal[row],
-                stop_joints[4 * row..4 * row + 4].to_vec(),
-                stop_weights[4 * row..4 * row + 4].to_vec(),
-            )
+    let surface = &stop["surface"];
+    let vertex = vec3s(&surface["position"]);
+    let (vertex_joints, vertex_weights) =
+        (glb.ints(at(&surface["joints"])), glb.floats(at(&surface["weights"])));
+    let (rows, corner) = (glb.ints(at(&stop["skin"]["row"])), glb.ints(at(&stop["skin"]["corner"])));
+    let (share, standoff) =
+        (glb.floats(at(&stop["skin"]["share"])), glb.floats(at(&stop["skin"]["standoff"])));
+    let backstop = (0..rows.len())
+        .map(|k| StopRow {
+            row: rows[k] as usize,
+            corners: core::array::from_fn(|c| {
+                let v = corner[3 * k + c] as usize;
+                (
+                    vertex[v],
+                    vertex_joints[4 * v..4 * v + 4].to_vec(),
+                    vertex_weights[4 * v..4 * v + 4].to_vec(),
+                )
+            }),
+            share: [share[3 * k], share[3 * k + 1], share[3 * k + 2]],
+            standoff: standoff[k],
         })
         .collect();
     Cloth { pins, skinned, capsules, backstop }
@@ -452,23 +515,29 @@ fn turning_one_joint_at_a_time_moves_the_pins_and_the_skinned_vertices_as_the_gl
                     moved += (d > MIN_MOVE) as usize;
                 }
             }
-            for (row, position, normal, joints, weights) in &cloth.backstop {
-                let expected = blend(&m, joints, weights, *position);
-                let got = Vec3::from_array(pose.backstop_position[*row]);
+            for stop in &cloth.backstop {
+                // The plane over the triangle the skin makes of the row's three vertices, by the matrices `m`.
+                let at = |m: &[Mat4]| {
+                    plane(
+                        stop.corners.clone().map(|(p, joints, weights)| blend(m, &joints, &weights, p)),
+                        stop.share,
+                        stop.standoff,
+                    )
+                };
+                let (expected, direction) = at(&m);
+                let got = Vec3::from_array(pose.backstop_position[stop.row]);
                 assert!(
                     got.distance(expected) < SKIN_TOL,
-                    "{name}: cloth {i} backstop row {row} is at {got}, the skin has {expected}"
+                    "{name}: cloth {i} backstop row {} is at {got}, the skin has {expected}",
+                    stop.row
                 );
-                let direction = (0..4)
-                    .map(|k| m[joints[k] as usize].transform_vector3(*normal) * weights[k])
-                    .fold(Vec3::ZERO, |a, b| a + b)
-                    .normalize();
-                let got = Vec3::from_array(pose.backstop_normal[*row]);
+                let got = Vec3::from_array(pose.backstop_normal[stop.row]);
                 assert!(
                     got.distance(direction) < SKIN_TOL,
-                    "{name}: cloth {i} backstop row {row} faces {got}, the skin has {direction}"
+                    "{name}: cloth {i} backstop row {} faces {got}, the skin has {direction}",
+                    stop.row
                 );
-                let d = expected.distance(blend(&rest_skin, joints, weights, *position));
+                let d = expected.distance(at(&rest_skin).0);
                 biggest = biggest.max(d);
                 moved += (d > MIN_MOVE) as usize;
             }

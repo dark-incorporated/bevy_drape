@@ -84,7 +84,7 @@ fn every_file_level_rule_has_its_writers_name() {
         (
             ExportRule::UnknownSpecVersion,
             "unknown_spec_version",
-            tampered("cape.glb", |j| j["extensions"]["DARKINC_xpbd_cloth"]["specVersion"] = json!("2.0")),
+            tampered("cape.glb", |j| j["extensions"]["DARKINC_xpbd_cloth"]["specVersion"] = json!("1.0")),
         ),
         (
             ExportRule::SolverIsNotTheReferenceStep,
@@ -151,9 +151,13 @@ fn every_accessor_rule_has_its_writers_name() {
         ),
         (
             ExportRule::MissingAccessor,
-            broken("cape.glb", 0, "backstop.joints", |j, _, _| {
-                cloth(j)["backstop"].as_object_mut().unwrap().remove("joints");
+            broken("cape.glb", 0, "backstop.surface.joints", |j, _, _| {
+                cloth(j)["backstop"]["surface"].as_object_mut().unwrap().remove("joints");
             }),
+        ),
+        (
+            ExportRule::BackstopRowsNotPartitioned,
+            broken("cape.glb", 0, "backstop.skin.row", |j, bin, a| put_u32(bin, offset_of(j, a), 1)),
         ),
         (
             ExportRule::MissingAccessor,
@@ -464,6 +468,7 @@ fn every_rule_name_is_the_writers() {
         "rows_not_one_per_free_particle",
         "colour_ends_invalid",
         "backstop_cloth_not_inner",
+        "backstop_rows_not_partitioned",
         "cloth_names_no_skin",
         "extension_required_not_used",
     ];
@@ -492,6 +497,7 @@ fn every_rule_name_is_the_writers() {
         RowsNotOnePerFreeParticle,
         ColourEndsInvalid,
         BackstopClothNotInner,
+        BackstopRowsNotPartitioned,
         ClothNamesNoSkin,
         ExtensionRequiredNotUsed,
     ];

@@ -50,11 +50,12 @@ use bevy_drape::{ClothSim, FrameReport, Pose, Rig, RigArrays, SUBSTEP_S, SUBSTEP
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// The files' names and the sha256 `scripts/write_cloth_golden.py` printed for them (PR A, `dc2b703`).
+/// The files' names and the sha256 `scripts/write_cloth_golden.py` printed for them (golem_mcp's backstop-triangles PR, #137; the
+/// first two differ from PR A's only in the rig's backstop arrays, the third by round-off, 1.7e-14 m).
 const GOLDENS: [(&str, &str); 3] = [
-    ("hanging_swing", "353a19698d237c32a17139bee3bf81b44de818dfefce2c9762f44f93bf4cd4ae"),
-    ("capsule_push", "99ede4bec422b11bd82702270c76429fdbef5f0a401014c082eb243fc891b8e7"),
-    ("tether_max_distance_backstop", "ab0fb9a494925951569d691e90c287c0bb6cb9184e18aaf24a4c8b292beb4eaf"),
+    ("hanging_swing", "8bf86d139502593ec8dc0d1a4e05586d629b31b4e7351e55602fae2172ff72c8"),
+    ("capsule_push", "0f367215aec72633dfbd3d296b68c560f09158cba28401356d3c709c4a38faa5"),
+    ("tether_max_distance_backstop", "aae0a00f2283cbd2c2f9aadd62176cb1fa4c9734164d508ec873639895ac848e"),
 ];
 
 /// The most a particle's position may differ from the reference in the last [`SETTLED_FRAMES`] frames, in metres.

@@ -107,7 +107,8 @@ A malformed extension is refused whole and by the writer's own rule names (`RULE
 `skinning_matrix_not_unit_scale`, `joint_outside_skin`, `index_outside_its_array`, `negative_rest_length`,
 `negative_inverse_mass`, `non_finite`, `missing_accessor`, `accessor_type_mismatch`, `accessor_not_in_the_glb_chunk`,
 `accessor_is_sparse_or_strided`, `unknown_spec_version`, `solver_is_not_the_reference_step`, `rows_disagree`,
-`rows_not_one_per_free_particle`, `colour_ends_invalid`, `backstop_cloth_not_inner`, `cloth_names_no_skin`,
+`rows_not_one_per_free_particle`, `colour_ends_invalid`, `backstop_cloth_not_inner`, `backstop_rows_not_partitioned`,
+`cloth_names_no_skin`,
 `extension_required_not_used`. This reader adds two of its own: `malformed_extension` (the JSON is not the shape the
 spec gives) and `garment_does_not_match_cloth` (the node is not a one-primitive mesh skinned by the cloth's skin, or the
 binding lacks a row for a vertex). A rig the step cannot run is refused under the step's own `RigRule` name
@@ -130,8 +131,11 @@ ERROR bevy_drape::gltf: broken.glb: DARKINC_xpbd_cloth is ignored: cloth "garmen
   constraints in the order the rig stores them. The crate asks the compiler for nothing else; fast-math and
   `-C llvm-args=-fp-contract` must stay off.
 - **The pose layer** (`skin::pose_layer`) is `golem_blender.dressing.xpbd.pose.pose_layer` in `f32`, summed in the
-  reference's order: pins and backstop rows by linear blend skinning, normals as directions, capsule ends and sphere
-  centres by their joint.
+  reference's order: pins by linear blend skinning, capsule ends and sphere centres by their joint, and a backstop row
+  on the skin by the triangle its three posed corners make (`pose::triangle_plane`: the unit normal of the posed
+  triangle, and the row's point on it moved out by its standoff). The corners are skinned once each, so the plane is
+  the one the body mesh shows under a twist; a normal blended from rest would not be. A row that reads a cloth below
+  takes the same plane over that cloth's triangle, from the same function.
 - **Cloths over cloths.** The cloths of a file are one stack (`ClothStack`), stepped inner first. A backstop row that
   names an inner cloth (`backstop.sim`) reads a triangle of that cloth's proxy before and after the window the inner
   cloth stepped, as the reference's `ClothStack` does.
@@ -173,7 +177,7 @@ vertices for the last row). It does not include the GPU upload, which a headless
   file's sha256 to the one `Ladvien/golem_mcp` wrote.
 - `tests/rig.rs`: one case for each rule a rig can break.
 - `tests/export.rs`: one case for each rule of the file format, by tampering with a fixture; the writer's names.
-- `tests/skin.rs`: the pose layer; a cape held outside a moving skirt only by reading it; and single joints turned one at a time (a shoulder, the spine, each thigh) with the pins, capsule ends, backstop rows and the CPU-skinned vertices of the written mesh compared with a linear-blend skin written in the test from the GLB's own `JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices` and node tree, to 1e-4 (a wrong joint or bind matrix fails it).
+- `tests/skin.rs`: the pose layer; a cape held outside a moving skirt only by reading it; and single joints turned one at a time (a shoulder, the spine, each thigh) with the pins, capsule ends, backstop rows (the plane over the posed triangle each lies on) and the CPU-skinned vertices of the written mesh compared with a linear-blend skin written in the test from the GLB's own `JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices` and node tree, to 1e-4 (a wrong joint or bind matrix fails it).
 - `tests/app.rs`: a fixture loaded on a `MinimalPlugins` app; every vertex of the written mesh drawn where the cloth is,
   to 0.1 mm, as a particle, on a proxy triangle and by the CPU's skin; two spawns with their own meshes; a scaled scene.
 - `tests/headless.rs`: 240 frames with no `WARN` and no `ERROR`. `tests/refusal.rs`: a malformed extension logs one
@@ -190,9 +194,9 @@ the spine turned 50 degrees about Y over 120 frames at a fixed 1/60 s, seen from
 | View | Garment area, on / off | Mask overlap (IoU) | Centroid apart | Pixels no garment touches that differ | CPU-skinned waist, mean / p99 difference |
 |---|---|---|---|---|---|
 | settled, front | 1.010 | 0.974 | 2.0 px | 0 of 58,165 | 0.19 / 1 level (1013 px, judged) |
-| settled, back | 1.007 | 0.936 | 2.0 px | 0 of 42,252 | 4.5 / 41 (cape in front; not judged) |
-| turned, front | 1.088 | 0.880 | 9.5 px | 0 of 50,975 | 7.9 / 29 (cloth lags the twist; not judged) |
-| turned, back | 1.001 | 0.899 | 5.6 px | 0 of 45,106 | 24 / 129 (not judged) |
+| settled, back | 1.007 | 0.936 | 2.0 px | 0 of 42,253 | 4.5 / 41 (cape in front; not judged) |
+| turned, front | 1.087 | 0.883 | 9.6 px | 0 of 50,975 | 6.6 / 29 (cloth lags the twist; not judged) |
+| turned, back | 1.005 | 0.899 | 6.4 px | 0 of 45,117 | 24 / 131 (not judged) |
 
 The garment draws, and it sits where plain skinning puts it; the body and background (everything no garment covers
 or touches) are the same picture to the level. The only region where plugin and control must agree is the waist, whose
@@ -207,23 +211,23 @@ python3 examples/render_compare.py frames skirt_cape_with_body.glb
 
 ### Against the reference, over the same motion
 
-The render showed a few millimetres of skin through the skirt at the right hip in the turned front view, with the plugin
-on and not with it off. `examples/dump.rs` (headless, no GPU, no feature) runs the plugin over the same motion (31 frames at
+The render once showed a few millimetres of skin through the skirt at the right hip in the turned front view, with the
+plugin on and not with it off. That came from the backstop rows' blended normals and is gone (below). `examples/dump.rs` (headless, no GPU, no feature) runs the plugin over the same motion (31 frames at
 rest, then the spine turned 50 degrees about Y over 120 frames, a fixed 1/60 s) and writes every frame's particles;
 `examples/reference_compare.py` runs golem's float64 solver (`golem_blender.dressing.xpbd`) over the file's own arrays
 (read back by `golem_mcp.cloth_export.read_cloths`) with the same skinning matrices, and compares:
 
 | | |
 |---|---|
-| Particle deviation, `bevy_drape` (f32) against the reference (f64), all 596 particles | frame 120: max 2.2e-5, p99 1.0e-5; worst over the 121 frames 3.5e-5 (limit, fixed first: 5e-4) |
-| Skirt particles more than 1 mm inside the body mesh at frame 120 | 2 of 392 in both; deepest 1.5 mm; the same particles, to every digit printed |
-| Skirt render vertices / triangles through | 4 of 3393 (deepest 2.9 mm) / 14 of 6460 triangles by their surface (3.2 mm), in both |
-| The skinned garment with no cloth | no vertex through (0.9 mm clear) |
+| Particle deviation, `bevy_drape` (f32) against the reference (f64), all 596 particles | frame 120: max 2.3e-5, p99 1.3e-5; worst over the 121 frames 3.5e-5 (limit, fixed first: 5e-4; with the blended normals, 2.2e-5 and 1.0e-5) |
+| Skirt particles inside the body mesh at frame 120 | 0 of 392 in both, deepest 0.9 mm clear; with the blended normals, 2 of 392, deepest 1.5 mm inside |
+| Skirt render vertices / triangles inside | 0 of 3393 / 0 of 6460 in both, deepest 0.1 mm clear; with the blended normals, 4 and 14 |
+| Cape | 0 of 204 particles, 0 of 341 triangles, in both |
 
-So the port is faithful and the penetration is the cloth model's, not the port's: each backstop half-space keeps its
-surface point 4.4 mm outside the body, but its normal is a linear blend of the joints' rotations of the rest normal, and
-under a 50 degree twist of the spine it tilts (the cosine with the body's normal is 0.98 at the first percentile at rest, 0.81 after the turn, and 0.71 at the deepest row), so a particle that sits on
-its plane can be inside the body. Units are the file's; the fixture's figure is the dressing's metres times 0.55.
+Each backstop row on the skin reads the body triangle it was drafted on: the plugin skins the triangle's three corners
+and puts the plane on the posed triangle, so the plane follows the surface the renderer shows. (A blended normal tilted
+under the 50 degree twist: its cosine with the body's normal was 0.98 at the first percentile at rest and 0.81 after
+the turn, and a particle that sat on its plane could be inside the body.) Units are the file's; the fixture's figure is the dressing's metres times 0.55.
 
 `cargo test --doc` runs the doctests, which nextest does not. `tests/fixtures/README.md` says where the two GLBs came from.
 
