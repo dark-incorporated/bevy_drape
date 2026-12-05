@@ -1,6 +1,6 @@
 //! `bevy_drape`: XPBD cloth for the capes, skirts and dresses of a glTF character.
 //!
-//! [`ClothPlugin`] is the runtime (feature `bevy`, on by default): it reads the `DARKINC_xpbd_cloth` extension of a dressed GLB (see [`export`]),
+//! `ClothPlugin` is the runtime (feature `bevy`, on by default): it reads the `DARKINC_xpbd_cloth` extension of a dressed GLB (see `export`),
 //! poses the cloth from the spawned skeleton, steps it and writes the garment's mesh; the README has the contract.
 //!
 //! Under it, the step is plain functions with no `App` in sight: build a [`Rig`] from its arrays, compile it into a
