@@ -44,9 +44,17 @@ jobs:
       - name: Build with only the declared features
         run: cargo build
 
+      # The engine is a feature. Without it the crate is the step, the kernel and the surface pick, which an evaluator
+      # or a binding builds with no engine: a bevy item used outside `cfg(feature = "bevy")` fails here.
+      - name: Build without the engine
+        run: cargo build --no-default-features
+
       - uses: taiki-e/install-action@nextest
       - name: Test
         run: cargo nextest run --no-fail-fast
+
+      - name: Test without the engine
+        run: cargo nextest run --no-default-features --no-fail-fast
 
       # The optimiser is where a fused multiply-add or a reassociated sum would break the bit-for-bit replay of the
       # golden files, so they run optimised too.

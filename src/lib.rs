@@ -1,11 +1,14 @@
 //! `bevy_drape`: XPBD cloth for the capes, skirts and dresses of a glTF character.
 //!
-//! [`ClothPlugin`] is the runtime: it reads the `DARKINC_xpbd_cloth` extension of a dressed GLB (see [`export`]),
+//! [`ClothPlugin`] is the runtime (feature `bevy`, on by default): it reads the `DARKINC_xpbd_cloth` extension of a dressed GLB (see [`export`]),
 //! poses the cloth from the spawned skeleton, steps it and writes the garment's mesh; the README has the contract.
 //!
 //! Under it, the step is plain functions with no `App` in sight: build a [`Rig`] from its arrays, compile it into a
 //! [`ClothSim`], and give [`ClothSim::step_frame`] a [`State`] and the [`Pose`] the body has at the start and the
 //! end of the frame. It is generic over `f32` (the game) and `f64` (the reference): [`Real`].
+//!
+//! [`Kernel`] steps the cloths of a character together over poses the caller makes, in either precision, with no
+//! engine: `default-features = false` is the step, the kernel and the surface pick.
 //!
 //! It is the step of `golem_blender.dressing.xpbd`, the Python reference that judges a garment, written again
 //! operation for operation. `tests/golden.rs` replays that reference's golden files: in `f64` bit for bit, in
@@ -53,26 +56,37 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "bevy")]
 pub mod export;
+#[cfg(feature = "bevy")]
 mod garment;
+#[cfg(feature = "bevy")]
 mod gltf;
+pub mod kernel;
 mod pose;
 mod real;
 mod rig;
+#[cfg(feature = "bevy")]
 mod runtime;
+#[cfg(feature = "bevy")]
 pub mod skin;
+#[cfg(feature = "bevy")]
 pub mod stack;
 mod step;
 pub mod surface;
 
+#[cfg(feature = "bevy")]
 pub use gltf::{ClothFault, ClothFaults, ClothGltfHandler};
-pub use pose::{Pose, PoseError};
+pub use kernel::{Kernel, KernelError};
+pub use pose::{Pose, PoseError, triangle_plane};
 pub use real::Real;
 pub use rig::{Rig, RigArrays, RigError, RigRule};
+#[cfg(feature = "bevy")]
 pub use runtime::{
     ClothCharacter, ClothNode, ClothPlugin, ClothRejected, ClothRuntime, ClothSettings, ClothSystems,
     ClothTimestep, MAX_CATCH_UP_SUBSTEPS,
 };
+#[cfg(feature = "bevy")]
 pub use stack::{ClothError, ClothStack, Layer};
 pub use step::{ClothSim, FrameReport, State, StepError};
 

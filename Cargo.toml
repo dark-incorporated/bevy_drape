@@ -17,8 +17,9 @@ include = ["/src/**", "/Cargo.toml", "/README.md", "/CHANGELOG.md", "/LICENSE-*"
 [dependencies]
 # The engine, trimmed to the features the crate's code names. CI runs a plain `cargo build` (no
 # dev-dependencies) first, so a hole in this list cannot hide behind the tests' features. The step (`step`, `rig`,
-# `pose`, `real`) uses none of it.
-bevy = { version = "0.20.1", default-features = false, features = [
+# `pose`, `real`), the surface pick and the stack kernel (`surface`, `kernel`) use none of it: the feature `bevy` is
+# what the rest of the crate needs, and `--no-default-features` builds without it.
+bevy = { optional = true, version = "0.20.1", default-features = false, features = [
     "std",                      # `Vec`, `String` and the std-only error types
     "bevy_log",                 # `error!` for a cloth that is left out, `warn_once!` for one that cannot run
     "bevy_asset",               # `LoadContext`, which the glTF hooks receive, `Assets`
@@ -46,8 +47,13 @@ serde_json = "1"  # reads the golden files
 sha2 = "0.10"     # pins the golden files to the ones the Python reference wrote
 
 [features]
+# The engine: the plugin, the glTF reader and the game's stack. Off, the crate is the step, the surface pick and the
+# stack kernel, with no dependency (an evaluator or a binding takes that). On by default.
+default = ["bevy"]
+bevy = ["dep:bevy"]
 # What `examples/render.rs` needs to draw a frame on a GPU. Off by default: the tests and CI run headless.
 render = [
+    "bevy",
     "bevy/bevy_core_pipeline",
     "bevy/bevy_light",
     "bevy/bevy_pbr",
@@ -63,6 +69,10 @@ render = [
 name = "render"
 required-features = ["render"]
 
+[[example]]
+name = "dump"
+required-features = ["bevy"]
+
 [[bench]]
 name = "step"
 harness = false
@@ -70,6 +80,29 @@ harness = false
 [[bench]]
 name = "runtime"
 harness = false
+required-features = ["bevy"]
+
+# The tests that run the engine, the glTF reader or the game's stack. `golden`, `pick` and `rig` need none of it and
+# run with `--no-default-features`.
+[[test]]
+name = "app"
+required-features = ["bevy"]
+
+[[test]]
+name = "export"
+required-features = ["bevy"]
+
+[[test]]
+name = "headless"
+required-features = ["bevy"]
+
+[[test]]
+name = "refusal"
+required-features = ["bevy"]
+
+[[test]]
+name = "skin"
+required-features = ["bevy"]
 
 [lints.rust]
 missing_docs = "warn"

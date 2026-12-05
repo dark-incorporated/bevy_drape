@@ -14,8 +14,10 @@ that the character's Python reference (`Ladvien/golem_mcp`, `golem_blender.dress
 judge (the evaluator's `ClothSim`, in `float64`) and this crate are one algorithm, and the crate's tests replay the
 judge's golden files to prove it. The plan is `docs/plans/cloth-simulation.md` in `Ladvien/golem_mcp`.
 
-The crate has two layers. The **step** (`Rig`, `ClothSim`, `Pose`, `State`) is plain functions with no `App` in sight.
-The **runtime** (`ClothPlugin`) reads the `DARKINC_xpbd_cloth` extension that `golem_mcp`'s `dress_character` writes into a
+The crate has three layers. The **step** (`Rig`, `ClothSim`, `Pose`, `State`) is plain functions with no `App` in sight.
+The **kernel** (`kernel::Kernel`, with `surface`) steps the cloths of a character together, over poses the caller has
+made, generic over `f32` and `f64`; the game's stack and the Python reference's evaluator are the same code in two
+precisions. The **runtime** (`ClothPlugin`) reads the `DARKINC_xpbd_cloth` extension that `golem_mcp`'s `dress_character` writes into a
 dressed GLB, poses the cloth from the spawned skeleton every frame, steps it, and writes the garment's mesh.
 
 ## Quick start (the runtime)
@@ -146,6 +148,11 @@ ERROR bevy_drape::gltf: broken.glb: DARKINC_xpbd_cloth is ignored: cloth "garmen
   wherever it started. A triangle with no area in a pose is refused
   (`ClothError::Pick`), not skipped. The specification is the reference's README (`golem_mcp`, "The plane a skin row
   reads"). A row that reads a cloth below takes the plane over that cloth's triangle, as before.
+- **One stack, two precisions.** `kernel::Kernel<T, C>` is the stack's step: the skin pick, the reads of an inner
+  cloth's triangle at both ends of the window, and the step, over the poses the caller writes into each layer (`prev`,
+  `next`) and the two ends of the skin surface. It is generic over `Real` and has no engine in it. `ClothStack` is the
+  game's: the file's cloths in the kernel's terms, and `skin::pose_layer` in `f32` to make the poses from a skeleton's
+  matrices. A caller with its own poses (an evaluator in `f64`, a binding) builds a `Kernel<f64, _>` and writes them.
 - **Cloths over cloths.** The cloths of a file are one stack (`ClothStack`), stepped inner first. A backstop row that
   names an inner cloth (`backstop.sim`) reads a triangle of that cloth's proxy before and after the window the inner
   cloth stepped, as the reference's `ClothStack` does.
@@ -160,6 +167,18 @@ let mut sim = ClothSim::new(rig);
 // each 60 Hz frame, with the pose at its start and at its end:
 sim.step_frame(&mut state, &pose, &pose)?;
 ```
+
+## Features
+
+| feature | default | what it turns on |
+|---|---|---|
+| `bevy` | yes | the engine: `ClothPlugin`, the glTF reader (`export`), the pose layer (`skin`) and the game's stack (`stack`) |
+| `render` | no | what `examples/render.rs` draws with (implies `bevy`) |
+
+`default-features = false` leaves the step, `kernel` and `surface`, with no dependency at all: a library that runs the
+cloth in `f64` (an evaluator, a Python binding) builds in seconds, not with the engine. The tests that need the engine
+(`app`, `export`, `headless`, `refusal`, `skin`) are `required-features = ["bevy"]`; `golden`, `pick`, `rig` and `kernel`
+run without it.
 
 ## Cost
 
