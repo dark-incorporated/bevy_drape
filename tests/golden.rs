@@ -222,7 +222,10 @@ fn the_golden_files_are_the_bytes_the_reference_wrote() {
     for (name, sha256) in GOLDENS {
         let bytes = std::fs::read(path(name)).unwrap();
         let hex: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hex, sha256, "tests/golden/{name}.json is not the file Ladvien/golem_mcp wrote (dc2b703)");
+        assert_eq!(
+            hex, sha256,
+            "tests/golden/{name}.json is not the file Ladvien/golem_mcp wrote (dc2b703; tether_max_distance_backstop: ba87903)"
+        );
     }
 }
 
