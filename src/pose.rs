@@ -1,11 +1,11 @@
 //! The pose: the body-driven inputs of a substep, already in the cloth's model space.
 //!
 //! The reference's pose layer (skinning the pins, the backstop and the colliders by the joint transforms)
-//! produces these at the two ends of a frame; the step interpolates between them. [`crate::skin::pose_layer`] is
-//! that layer.
+//! produces these at the two ends of a frame; the step interpolates between them. `skin::pose_layer` (the game's, in
+//! `f32`) is that layer.
 //!
-//! A backstop row reads a triangle: the skin's, posed by [`crate::skin::pose_layer`], or an inner cloth's, read
-//! by [`crate::stack::ClothStack`]. [`triangle_plane`] makes the plane of either, one function for both.
+//! A backstop row reads a triangle: the skin's, posed by the pose layer, or an inner cloth's, read
+//! by the stack ([`crate::kernel::Kernel`]). [`triangle_plane`] makes the plane of either, one function for both.
 
 use crate::real::Real;
 use crate::rig::Rig;

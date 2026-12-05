@@ -105,7 +105,9 @@ impl GltfExtensionHandler for ClothGltfHandler {
                 self.nodes = nodes;
                 self.loaded = Some(Arc::new(stack));
             }
-            Err(crate::stack::ClothError::Rig(e)) => self.fault(&path, &e.cloth, e.rule.name(), &e.detail),
+            Err(crate::stack::ClothError::Kernel(crate::kernel::KernelError::Rig(e))) => {
+                self.fault(&path, &e.cloth, e.rule.name(), &e.detail)
+            }
             Err(other) => self.fault(&path, "file", "cloth_stack", &other.to_string()),
         }
     }
