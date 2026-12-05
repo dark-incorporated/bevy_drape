@@ -58,6 +58,12 @@ pub enum SurfaceError {
         /// The picked triangle.
         triangle: u32,
     },
+    /// The planes of the triangles in a row's band face so nearly opposite ways that their weighted mean has no
+    /// direction.
+    NoBlendedNormal {
+        /// The lowest-indexed triangle of the band.
+        triangle: u32,
+    },
 }
 
 impl fmt::Display for SurfaceError {
@@ -71,6 +77,12 @@ impl fmt::Display for SurfaceError {
             }
             Self::NoSmoothNormal { triangle } => {
                 write!(f, "skin surface triangle {triangle} has no smooth normal: its vertex normals oppose")
+            }
+            Self::NoBlendedNormal { triangle } => {
+                write!(
+                    f,
+                    "skin surface triangle {triangle} has no blended normal: its candidates' normals oppose"
+                )
             }
         }
     }
@@ -559,7 +571,7 @@ pub fn blend_plane<T: Real>(
     }
     let length = dot(direction, direction).sqrt();
     if !length.is_finite() || length < T::from_f64(SMOOTH_NORMAL_MIN) {
-        return Err(SurfaceError::NoSmoothNormal { triangle: candidates.first().map_or(0, |c| c.triangle) });
+        return Err(SurfaceError::NoBlendedNormal { triangle: candidates.first().map_or(0, |c| c.triangle) });
     }
     Ok((point, [direction[0] / length, direction[1] / length, direction[2] / length]))
 }
