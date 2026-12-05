@@ -1,24 +1,31 @@
-//! The skin a backstop row reads: the nearest triangle of the posed surface, picked every solver frame.
+//! The skin a backstop row reads: the triangles of the posed surface nearest the particle, blended into one plane every
+//! solver frame.
 //!
 //! This is `golem_blender.dressing.xpbd.surface` in a generic float type: the same operations in the same order,
-//! so in `f64` the crate gives the reference's bits and in `f32` the same triangle and a plane within rounding.
+//! so in `f64` the crate gives the reference's bits and in `f32` the same planes within rounding.
 //! For each skin row and frame the stack makes both planes the step interpolates (`ClothStack::step`):
 //!
 //! 1. the surface is posed at the frame's end;
-//! 2. the row's triangle, among the first `surfaceTriangles` of the surface (the layers beneath its cloth), is the
-//!    nearest one to the particle's position at the frame's start, by exact distance
-//!    (Ericson, *Real-Time Collision Detection*, 5.1.5), the distance compared in whole multiples of the file's
-//!    `pickQuantum` and a tie going to the lowest triangle index;
-//! 3. the plane's normal is the barycentric blend, at the closest point, of the corners' unit vertex normals (each the
-//!    normalised sum of the area-weighted normals of the triangles around the vertex, in ascending index), normalised
-//!    (Phong, DOI 10.1145/360825.360839);
-//! 4. its point is that point of the triangle moved `standoff` out along the normal;
-//! 5. the start plane is the same triangle at the same weights on the surface posed at the frame's start.
+//! 2. the row's candidates, among the first `surfaceTriangles` of the surface (the layers beneath its cloth), are the
+//!    triangles whose exact distance to the particle's position at the frame's start (Ericson, *Real-Time Collision
+//!    Detection*, 5.1.5) is less than the nearest one's plus the file's `pickBand`;
+//! 3. a candidate's weight is the smoothstep of `1 - (distance - nearest) / pickBand`: 1 at the nearest, 0 at the band's
+//!    far edge ([`band_weight`]);
+//! 4. a candidate's plane has its normal the barycentric blend, at the closest point, of the corners' unit vertex normals
+//!    (each the normalised sum of the area-weighted normals of the triangles around the vertex, in ascending index),
+//!    normalised (Phong, DOI 10.1145/360825.360839), and its point that point of the triangle moved `standoff` out
+//!    along the normal ([`plane_at`]);
+//! 5. the row's plane is the weighted mean of the candidates' points and of their normals, the candidates in
+//!    ascending triangle index, the normal then normalised ([`blend_plane`]);
+//! 6. the start plane is the same candidates at the same weights on the surface posed at the frame's start.
 //!
-//! There is no search radius. The nearest triangle is found exactly by a bounding volume hierarchy built once over the
-//! rest surface and refitted to every pose: a box is skipped only when no triangle in it can beat the best found, by
-//! the same `(quantised distance, index)` order the pick uses, with a margin of one quantum for the rounding of the
-//! box's distance. A triangle of exactly no area in a pose is refused by name, as is a vertex with no normal.
+//! The plane is a continuous function of the particle's position, so a held pose cannot settle into a cycle between two
+//! triangles that are nearly as far (the rule that took one nearest triangle did, at 0.01 to 0.15 mm a frame).
+//!
+//! There is no search radius. The nearest distance, and then every triangle in the band, is found exactly by a bounding
+//! volume hierarchy built once over the rest surface and refitted to every pose: a box is skipped only when no triangle
+//! in it can be nearer than the best found (or, for the band, inside the band). A triangle of exactly no area in a
+//! pose is refused by name, as is a vertex with no normal.
 
 use crate::real::Real;
 use core::fmt;
@@ -317,19 +324,17 @@ fn point_at<T: Real>(a: [T; 3], b: [T; 3], c: [T; 3], v: T, w: T) -> [T; 3] {
     core::array::from_fn(|k| (a[k] + (b[k] - a[k]) * v) + (c[k] - a[k]) * w)
 }
 
-/// The distance from `p` to the triangle as a whole number of `quantum`s, with the weights of the nearest point.
+/// The distance from `p` to the triangle, with the weights of the nearest point.
 #[inline]
-fn distance_key<T: Real>(p: [T; 3], a: [T; 3], b: [T; 3], c: [T; 3], quantum: T) -> (f64, T, T) {
+fn distance_to<T: Real>(p: [T; 3], a: [T; 3], b: [T; 3], c: [T; 3]) -> (T, T, T) {
     let (v, w) = closest_weights(p, a, b, c);
     let d = sub(p, point_at(a, b, c, v, w));
-    let length = dot(d, d).sqrt();
-    ((length / quantum + T::from_f64(0.5)).to_f64().floor(), v, w)
+    (dot(d, d).sqrt(), v, w)
 }
 
-/// The lowest key any triangle in `bounds` could have for `p`: the distance to the box less one quantum (which covers
-/// the rounding of the two distances), as whole quanta.
+/// The distance from `p` to the box `bounds`: no triangle in it is nearer.
 #[inline]
-fn box_key<T: Real>(bounds: &[T; 6], p: [T; 3], quantum: T) -> f64 {
+fn box_gap<T: Real>(bounds: &[T; 6], p: [T; 3]) -> T {
     let mut squared = T::ZERO;
     for k in 0..3 {
         let below = bounds[k] - p[k];
@@ -343,67 +348,91 @@ fn box_key<T: Real>(bounds: &[T; 6], p: [T; 3], quantum: T) -> f64 {
         };
         squared = squared + gap * gap;
     }
-    let length = squared.sqrt();
-    let reach = if length > quantum { length - quantum } else { T::ZERO };
-    (reach / quantum + T::from_f64(0.5)).to_f64().floor()
+    squared.sqrt()
 }
 
-/// The triangle of the first `limit` of `posed` nearest `p`, and the weights of the nearest point in it. Exact: the
-/// triangle with the lowest `(distance in quanta, index)`. `hint` is a triangle to try first (last frame's pick): it
-/// only makes the search faster, never changes the answer.
-pub fn nearest<T: Real>(
+/// The weight of a triangle `distance` away when the nearest is `nearest` away: 1 at the nearest, 0 at `band` further,
+/// the smoothstep between (the reference's `band_weight`).
+#[inline]
+pub fn band_weight<T: Real>(distance: T, nearest: T, band: T) -> T {
+    let mut t = T::ONE - (distance - nearest) / band;
+    if t < T::ZERO {
+        t = T::ZERO;
+    }
+    if t > T::ONE {
+        t = T::ONE;
+    }
+    (t * t) * (T::from_f64(3.0) - T::from_f64(2.0) * t)
+}
+
+/// A triangle in a row's band: its nearest point to the particle is at the weights `(v, w)`, and `weight` is its band
+/// weight (more than 0, at most 1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Candidate<T> {
+    /// The triangle.
+    pub triangle: u32,
+    /// The weights of the nearest point: `a + (b - a) v + (c - a) w`.
+    pub v: T,
+    /// See `v`.
+    pub w: T,
+    /// The band weight.
+    pub weight: T,
+}
+
+/// The candidates of the row at `p`: every triangle of the first `limit` of `posed` less than `band` further from `p`
+/// than the nearest one, in ascending triangle index, each with the weights of its nearest point and its band weight,
+/// put in `out` (cleared first). Exact: the nearest distance is found over the whole hierarchy, then every triangle in
+/// the band. Returns the nearest triangle with the lowest index (the next frame's `hint`: it only makes the search
+/// faster, never changes the answer), or `None` for a surface of no triangles below `limit`.
+#[allow(clippy::too_many_arguments)]
+pub fn band<T: Real>(
     topology: &Topology,
     bvh: &Bvh,
     posed: &Posed<T>,
     p: [T; 3],
-    quantum: T,
+    width: T,
     limit: u32,
     hint: Option<u32>,
-) -> Option<(u32, T, T)> {
-    struct Best<T> {
-        key: f64,
-        triangle: u32,
-        v: T,
-        w: T,
-    }
-    let mut best: Option<Best<T>> = None;
-    let consider = |t: u32, best: &mut Option<Best<T>>| {
-        let [a, b, c] = topology.triangles[t as usize].map(|v| posed.vertices[v as usize]);
-        let (key, v, w) = distance_key(p, a, b, c, quantum);
-        if best.as_ref().is_none_or(|b| key < b.key || (key == b.key && t < b.triangle)) {
-            *best = Some(Best { key, triangle: t, v, w });
-        }
-    };
-    if let Some(t) = hint.filter(|&t| t < limit) {
-        consider(t, &mut best);
-    }
+    out: &mut Vec<Candidate<T>>,
+) -> Option<u32> {
+    out.clear();
     if bvh.nodes.is_empty() {
         return None;
+    }
+    let corners = |t: u32| topology.triangles[t as usize].map(|v| posed.vertices[v as usize]);
+    // The nearest distance.
+    let mut nearest: Option<T> = None;
+    if let Some(t) = hint.filter(|&t| t < limit) {
+        let [a, b, c] = corners(t);
+        nearest = Some(distance_to(p, a, b, c).0);
     }
     let mut stack = [0_u32; MAX_DEPTH];
     let mut top = 1;
     while top > 0 {
         top -= 1;
         let node = bvh.nodes[stack[top] as usize];
-        let key = box_key(&posed.boxes[stack[top] as usize], p, quantum);
         if node.lowest >= limit {
             continue;
         }
-        if let Some(b) = &best
-            && (key > b.key || (key == b.key && node.lowest > b.triangle))
+        if let Some(best) = nearest
+            && box_gap(&posed.boxes[stack[top] as usize], p) > best
         {
             continue;
         }
         if node.count > 0 {
             for &t in &bvh.order[node.first as usize..(node.first + node.count) as usize] {
                 if t < limit {
-                    consider(t, &mut best);
+                    let [a, b, c] = corners(t);
+                    let (d, _, _) = distance_to(p, a, b, c);
+                    if nearest.is_none_or(|best| d < best) {
+                        nearest = Some(d);
+                    }
                 }
             }
         } else {
             let (l, r) = (node.left, node.right);
-            let lk = box_key(&posed.boxes[l as usize], p, quantum);
-            let rk = box_key(&posed.boxes[r as usize], p, quantum);
+            let lk = box_gap(&posed.boxes[l as usize], p);
+            let rk = box_gap(&posed.boxes[r as usize], p);
             // The nearer child is popped first.
             let (near, far) = if lk <= rk { (l, r) } else { (r, l) };
             // The stack holds at most one more entry than the hierarchy is deep, and a hierarchy that halves its
@@ -413,7 +442,38 @@ pub fn nearest<T: Real>(
             top += 2;
         }
     }
-    best.map(|b| (b.triangle, b.v, b.w))
+    let nearest = nearest?;
+    // Every triangle in the band.
+    let edge = nearest + width;
+    top = 1;
+    stack[0] = 0;
+    while top > 0 {
+        top -= 1;
+        let node = bvh.nodes[stack[top] as usize];
+        if node.lowest >= limit || box_gap(&posed.boxes[stack[top] as usize], p) >= edge {
+            continue;
+        }
+        if node.count > 0 {
+            for &t in &bvh.order[node.first as usize..(node.first + node.count) as usize] {
+                if t < limit {
+                    let [a, b, c] = corners(t);
+                    let (d, v, w) = distance_to(p, a, b, c);
+                    if d < edge {
+                        let weight = band_weight(d, nearest, width);
+                        if weight > T::ZERO {
+                            out.push(Candidate { triangle: t, v, w, weight });
+                        }
+                    }
+                }
+            }
+        } else {
+            stack[top] = node.right;
+            stack[top + 1] = node.left;
+            top += 2;
+        }
+    }
+    out.sort_unstable_by_key(|c| c.triangle);
+    out.iter().find(|c| c.weight >= T::ONE).map(|c| c.triangle)
 }
 
 /// The unit normal at `vertex` of `vertices`: the sum, over the triangles around it in ascending index, of
@@ -470,4 +530,36 @@ pub fn plane_at<T: Real>(
     let normal = [blend[0] / length, blend[1] / length, blend[2] / length];
     let point: [T; 3] = core::array::from_fn(|k| ((u * a[k] + v * b[k]) + w * c[k]) + standoff * normal[k]);
     Ok((point, normal))
+}
+
+/// The row's plane on `vertices`: the weighted mean, in candidate order, of its candidates' planes' points and normals
+/// ([`plane_at`]), the normal then normalised. `candidates` is not empty.
+pub fn blend_plane<T: Real>(
+    topology: &Topology,
+    vertices: &[[T; 3]],
+    candidates: &[Candidate<T>],
+    limit: u32,
+    standoff: T,
+    area_min: T,
+) -> Result<([T; 3], [T; 3]), SurfaceError> {
+    let mut point = [T::ZERO; 3];
+    let mut direction = [T::ZERO; 3];
+    let mut total = T::ZERO;
+    for c in candidates {
+        let (at, normal) = plane_at(topology, vertices, c.triangle, limit, c.v, c.w, standoff, area_min)?;
+        for k in 0..3 {
+            point[k] = point[k] + c.weight * at[k];
+            direction[k] = direction[k] + c.weight * normal[k];
+        }
+        total = total + c.weight;
+    }
+    for k in 0..3 {
+        point[k] = point[k] / total;
+        direction[k] = direction[k] / total;
+    }
+    let length = dot(direction, direction).sqrt();
+    if !length.is_finite() || length < T::from_f64(SMOOTH_NORMAL_MIN) {
+        return Err(SurfaceError::NoSmoothNormal { triangle: candidates.first().map_or(0, |c| c.triangle) });
+    }
+    Ok((point, [direction[0] / length, direction[1] / length, direction[2] / length]))
 }

@@ -56,7 +56,7 @@ use sha2::{Digest, Sha256};
 const GOLDENS: [(&str, &str); 3] = [
     ("hanging_swing", "55f5d8ca71fcbdc66b64b72c57dba5ee2aef26ca0b25c3722c69bc17a9985bf7"),
     ("capsule_push", "778b34b12b7951f5a31b9c950c5b7c8144ac83f350ec8549ca40e2d582c349c2"),
-    ("tether_max_distance_backstop", "d920d95e35b9b832fc4a7c493e46e08bc44bb2d42d7315427c2629fde78a8fff"),
+    ("tether_max_distance_backstop", "dbdbf15bfdf76cc92189e935b5add3d7d0a7022abb944bd1c3b0bd2c2fb436fd"),
 ];
 
 /// The most a particle's position may differ from the reference in the last [`SETTLED_FRAMES`] frames, in metres.

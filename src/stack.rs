@@ -160,6 +160,8 @@ pub struct ClothStack {
     layers: Vec<Layer>,
     before: Vec<Vec<[f32; 3]>>,
     skin: Option<Skin>,
+    /// A row's candidates while its plane is made.
+    candidates: Vec<surface::Candidate<f32>>,
 }
 
 impl ClothStack {
@@ -211,7 +213,7 @@ impl ClothStack {
             });
         }
         let before = layers.iter().map(|l| l.state.x.clone()).collect();
-        Ok(Self { layers, before, skin })
+        Ok(Self { layers, before, skin, candidates: Vec::new() })
     }
 
     /// The layers, inner first.
@@ -287,42 +289,40 @@ impl ClothStack {
                     let arrays = layer.sim.rig().arrays();
                     for (k, &row) in b.rows.iter().enumerate() {
                         let p = self.before[i][arrays.backstop_particle[row as usize] as usize];
-                        let pick = surface::nearest(
+                        let hint = layer.hints[k];
+                        let nearest = surface::band(
                             &skin.topology,
                             &skin.bvh,
                             &skin.next,
                             p,
-                            skin.file.pick_quantum,
+                            skin.file.pick_band,
                             b.surface_triangles,
-                            layer.hints[k],
+                            hint,
+                            &mut self.candidates,
                         );
-                        let Some((face, v, w)) = pick else {
+                        let Some(face) = nearest else {
                             return Err(ClothError::NoSurface { cloth: layer.cloth.name.clone() });
                         };
                         layer.hints[k] = Some(face);
                         let area = skin.file.normal_area_min;
                         let fault = |error| ClothError::Pick { cloth: layer.cloth.name.clone(), error };
                         let standoff = b.standoff[k];
-                        let (point, normal) = surface::plane_at(
+                        let (point, normal) = surface::blend_plane(
                             &skin.topology,
                             &skin.prev.vertices,
-                            face,
+                            &self.candidates,
                             b.surface_triangles,
-                            v,
-                            w,
                             standoff,
                             area,
                         )
                         .map_err(fault)?;
                         layer.start.backstop_position[row as usize] = point;
                         layer.start.backstop_normal[row as usize] = normal;
-                        let (point, normal) = surface::plane_at(
+                        let (point, normal) = surface::blend_plane(
                             &skin.topology,
                             &skin.next.vertices,
-                            face,
+                            &self.candidates,
                             b.surface_triangles,
-                            v,
-                            w,
                             standoff,
                             area,
                         )

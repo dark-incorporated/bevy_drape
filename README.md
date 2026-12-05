@@ -136,12 +136,14 @@ ERROR bevy_drape::gltf: broken.glb: DARKINC_xpbd_cloth is ignored: cloth "garmen
   joint. The file holds the skin surface (the body and the skinned layers below the cloths) once; `pose_surface` skins
   every vertex of it once a frame.
 - **The skin pick** (`surface`, driven by `ClothStack`). A backstop row on the skin names no triangle. Each solver
-  frame the stack poses the surface at the frame's end, finds the triangle nearest the particle's position at the
-  frame's start (exact: a bounding volume tree with branch and bound, among the first `surfaceTriangles` triangles,
-  the layers beneath the cloth; distances are rounded to `pickQuantum` before the lowest index breaks a tie), and puts
-  the plane on that triangle at the closest point, moved out by the standoff along the barycentric blend of the
-  area-weighted vertex normals. The start plane is the same triangle and weights on the surface at the frame's start.
-  So a sleeve that swings into a cape is found wherever it started. A triangle with no area in a pose is refused
+  frame the stack poses the surface at the frame's end, finds the triangles whose distance to the particle's position at
+  the frame's start is within `pickBand` of the nearest (exact: a bounding volume tree with branch and bound, among the
+  first `surfaceTriangles` triangles, the layers beneath the cloth), weighs each by the smoothstep of how far inside the
+  band it is, and puts the plane at the weighted mean of their planes (each at its closest point, moved out by the
+  standoff along the barycentric blend of the area-weighted vertex normals). The start plane is the same triangles and
+  weights on the surface at the frame's start. The plane is continuous in the particle's position, so a cloth held
+  against two triangles that are nearly as far cannot cycle between them. So a sleeve that swings into a cape is found
+  wherever it started. A triangle with no area in a pose is refused
   (`ClothError::Pick`), not skipped. The specification is the reference's README (`golem_mcp`, "The plane a skin row
   reads"). A row that reads a cloth below takes the plane over that cloth's triangle, as before.
 - **Cloths over cloths.** The cloths of a file are one stack (`ClothStack`), stepped inner first. A backstop row that
