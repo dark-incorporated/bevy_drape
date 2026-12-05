@@ -276,3 +276,33 @@ fn a_surface_with_a_triangle_of_no_area_is_refused_by_name() {
     let error = posed.refit(&c.topology, &c.bvh).unwrap_err();
     assert_eq!(error.to_string(), "skin surface triangle 0 has collapsed to zero area in a pose");
 }
+
+#[test]
+fn two_planes_in_the_band_that_face_opposite_ways_give_no_blended_normal_by_name() {
+    // Two plates over the same ground, 0.5 apart and wound opposite ways; the point between them is as far from one as
+    // from the other, so both weigh 1 and their unit normals cancel. Each plate alone has its normals.
+    let rest: Vec<[f32; 3]> = vec![
+        [-1.0, 0.0, -1.0],
+        [-1.0, 0.0, 1.0],
+        [1.0, 0.0, -1.0],
+        [-1.0, 0.5, -1.0],
+        [1.0, 0.5, -1.0],
+        [-1.0, 0.5, 1.0],
+    ];
+    let topology = Topology::new(vec![[0, 1, 2], [3, 4, 5]], 6);
+    let bvh = Bvh::build(&topology, &rest);
+    let mut posed = Posed::<f64>::new(6, &bvh);
+    posed.vertices = rest.iter().map(|p| p.map(f64::from)).collect();
+    posed.refit(&topology, &bvh).unwrap();
+    let mut out = Vec::new();
+    band(&topology, &bvh, &posed, [-0.5, 0.25, -0.5], 1.0, 2, None, &mut out);
+    assert_eq!(out.len(), 2);
+    let error = blend_plane(&topology, &posed.vertices, &out, 2, 0.0, 1.0e-14).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "skin surface triangle 0 has no blended normal: its candidates' normals oppose"
+    );
+    // The plate alone has a plane.
+    band(&topology, &bvh, &posed, [-0.5, 0.25, -0.5], 1.0, 1, None, &mut out);
+    blend_plane(&topology, &posed.vertices, &out, 1, 0.0, 1.0e-14).unwrap();
+}
