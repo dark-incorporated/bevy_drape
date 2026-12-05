@@ -5,17 +5,18 @@ that made them. Nothing here is hand-edited.
 
 | File | Bytes | sha256 | Outfit | Cloths (particles) |
 |---|---|---|---|---|
-| `cape.glb` | 634,640 | `fdc9a0326bed088f180211a2e94be6088fae821841a90f28f0d7dcb145ec77ba` | cape | `garment_0_cape` (204) |
-| `skirt_cape.glb` | 1,305,640 | `ed90ac443d128b851556093ccffec9f2ef7c4f370e83ed03b3dfb14fafbb5cbb` | skirt, then cape | `garment_0_skirt` (392), `garment_1_cape` (204); the cape's backstop reads 23 rows of the skirt |
-| `traveller.glb` | 1,779,928 | `2522825218d37b81d46c81c43301dd52ffbbb6f266390b41d7cec5b56d9171f9` | top, jacket, cape | `garment_2_cape` (204); the top and the jacket are skinned, so the cape's skin surface is the body, the top and the jacket |
+| `cape.glb` | 634,640 | `9a566f633ec50aed36925308ba22942238c0fd0908a32c4489ddcd36c1cae5cb` | cape | `garment_0_cape` (204) |
+| `skirt_cape.glb` | 1,305,636 | `755e14d846211a51d6471801fe74e77196684bc9a5066c41564280262d28413f` | skirt, then cape | `garment_0_skirt` (392), `garment_1_cape` (204); the cape's backstop reads 23 rows of the skirt |
+| `traveller.glb` | 1,779,924 | `00aaaa3502d41be6b85a227882ea6efd4e2ccf3534851d2d0796e36af4952078` | top, jacket, cape | `garment_2_cape` (204); the top and the jacket are skinned, so the cape's skin surface is the body, the top and the jacket |
 
 Most of each file is the skin surface (the body, and the skinned layers below a cloth, once) and one 181,178-byte PNG (the cotton base colour), which is how golem writes it.
 
 ## Provenance
 
-- **Writer:** `Ladvien/golem_mcp` at `f670bfe` (branch `feat/backstop-repick`, issue #145): spec version 3.0. The file
-  holds the skin surface once (the root `surface` block) and each cloth names how many of its first triangles it reads
-  (`backstop.skin.surfaceTriangles`); a row names no triangle, it picks the nearest each frame. The reader refuses 2.0 by
+- **Writer:** `Ladvien/golem_mcp` at `ba87903` (branch `feat/pick-blend`, issue #145): spec version 3.0. The file
+  holds the skin surface once (the root `surface` block, with `pickBand`) and each cloth names how many of its first
+  triangles it reads (`backstop.skin.surfaceTriangles`); a row names no triangle, its plane is the weighted mean of the
+  planes of the triangles within `pickBand` of the nearest, found each frame. The reader refuses 2.0 by
   name. If the merged writer differs from that commit, regenerate and replace the sha256 values above.
 - **Body:** the evaluator's `regular_male`, put in a GLB by `write_body_glb` of golem's `tests/test_dressing.py`: scaled by
   0.55, turned 30 degrees about the vertical, Y up, 22 joints. The fixtures' gravity is therefore `(0, -5.3955, 0)`

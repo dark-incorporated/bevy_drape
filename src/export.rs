@@ -229,9 +229,9 @@ pub struct BackstopSkin {
 pub struct SkinSurface {
     /// The glTF skin whose joints [`joints`](Self::joints) index; every cloth that reads the surface is on it.
     pub skin: usize,
-    /// What a distance is rounded to before a tie goes to the lowest triangle index, file units. The writer gives the
-    /// dressing's 10 micrometres in the file's unit.
-    pub pick_quantum: f32,
+    /// The width of the band of distances, nearest triangle to farthest, over which a candidate's weight falls from 1 to 0,
+    /// file units. The writer gives the dressing's millimetre in the file's unit.
+    pub pick_band: f32,
     /// The shortest sum of area-weighted normals that is a vertex normal, file units squared.
     pub normal_area_min: f32,
     /// The vertices at rest, in the rest model space, `V`.
@@ -1098,7 +1098,7 @@ fn read_surface(
             ))
         }
     };
-    let (pick_quantum, normal_area_min) = (constant("pickQuantum")?, constant("vertexNormalAreaMin")?);
+    let (pick_band, normal_area_min) = (constant("pickBand")?, constant("vertexNormalAreaMin")?);
     let reader = Reader { source: Blob { gltf }, json, name: NAME };
     let position: Vec<[f32; 3]> = reader.rows("position")?;
     let joints: Vec<[u16; 4]> = reader.rows("joints")?;
@@ -1137,7 +1137,7 @@ fn read_surface(
         ));
     };
     joints_in(NAME, "surface.joints", skin, joints.iter().flatten().copied(), count)?;
-    Ok(SkinSurface { skin, pick_quantum, normal_area_min, position, joints, weights, triangles })
+    Ok(SkinSurface { skin, pick_band, normal_area_min, position, joints, weights, triangles })
 }
 
 /// Reads the extension from a loaded glTF: `Ok(None)` if the file does not carry it, the cloths if it does, and

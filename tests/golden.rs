@@ -56,7 +56,7 @@ use sha2::{Digest, Sha256};
 const GOLDENS: [(&str, &str); 3] = [
     ("hanging_swing", "55f5d8ca71fcbdc66b64b72c57dba5ee2aef26ca0b25c3722c69bc17a9985bf7"),
     ("capsule_push", "778b34b12b7951f5a31b9c950c5b7c8144ac83f350ec8549ca40e2d582c349c2"),
-    ("tether_max_distance_backstop", "d920d95e35b9b832fc4a7c493e46e08bc44bb2d42d7315427c2629fde78a8fff"),
+    ("tether_max_distance_backstop", "dbdbf15bfdf76cc92189e935b5add3d7d0a7022abb944bd1c3b0bd2c2fb436fd"),
 ];
 
 /// The most a particle's position may differ from the reference in the last [`SETTLED_FRAMES`] frames, in metres.
@@ -222,7 +222,10 @@ fn the_golden_files_are_the_bytes_the_reference_wrote() {
     for (name, sha256) in GOLDENS {
         let bytes = std::fs::read(path(name)).unwrap();
         let hex: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hex, sha256, "tests/golden/{name}.json is not the file Ladvien/golem_mcp wrote (dc2b703)");
+        assert_eq!(
+            hex, sha256,
+            "tests/golden/{name}.json is not the file Ladvien/golem_mcp wrote (dc2b703; tether_max_distance_backstop: ba87903)"
+        );
     }
 }
 

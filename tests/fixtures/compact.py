@@ -22,7 +22,7 @@ import sys
 
 EXT = "DARKINC_xpbd_cloth"
 KEEP = {("node",), ("layer",), ("skin",), ("particles", "count"), ("name",), ("backstop", "skin", "surfaceTriangles")}
-SURFACE_KEEP = {("skin",), ("pickQuantum",), ("vertexNormalAreaMin",)}
+SURFACE_KEEP = {("skin",), ("pickBand",), ("vertexNormalAreaMin",)}
 
 
 def read(path):

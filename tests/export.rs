@@ -146,7 +146,7 @@ fn every_file_level_rule_has_its_writers_name() {
             ExportRule::SurfaceConstantInvalid,
             "surface_constant_invalid",
             tampered("cape.glb", |j| {
-                j["extensions"]["DARKINC_xpbd_cloth"]["surface"]["pickQuantum"] = json!(0.0)
+                j["extensions"]["DARKINC_xpbd_cloth"]["surface"]["pickBand"] = json!(0.0)
             }),
         ),
         (

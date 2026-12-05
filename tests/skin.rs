@@ -20,9 +20,11 @@ fn fixture(name: &str) -> ClothFile {
 
 const JOINTS: usize = 22;
 /// The planes the stack made against the brute-force ones, file units: the surface is posed in f32 by both, the
-/// brute force picks in f64 and makes the plane in f64, so what is left is f32 rounding of values up to 2 on edges of
-/// a centimetre. Measured 3e-6 on points, 2.6e-5 on normals.
-const PLANE_TOL: f32 = 1.0e-4;
+/// brute force finds the band and makes the plane in f64, so what is left is f32 rounding of values up to 2 on edges of
+/// a centimetre, and of the weights (a band's weight moves by 1.5e-4 per 1e-7 of distance rounding at the steepest, and
+/// the planes it blends differ by up to a normal's width). Measured 3e-6 on points and 2.6e-5 on normals before the
+/// planes were blended, 1.6e-4 on normals after; **set after measuring**, 5e-4.
+const PLANE_TOL: f32 = 5.0e-4;
 const IDENTITY: Skinning = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
 
 /// A quarter turn about +y then a move: `p -> (z, y, -x) + t`.
@@ -84,14 +86,11 @@ fn closest_point(p: DVec3, [a, b, c]: [DVec3; 3]) -> DVec3 {
     [on(a, b), on(b, c), on(c, a)].into_iter().min_by(|x, y| x.distance(p).total_cmp(&y.distance(p))).unwrap()
 }
 
-/// A distance in whole multiples of the surface's pick quantum, as the spec rounds it.
-fn quanta(distance: f64, surface: &SkinSurface) -> f64 {
-    (distance / f64::from(surface.pick_quantum) + 0.5).floor()
-}
-
-/// The plane a skin row with the particle at `x` reads on the surface `end` (the triangles `surface.triangles`), made
-/// on `at` for its point and normal: the brute-force nearest triangle (every triangle, f64), its Phong normal from
-/// the area-weighted vertex normals, and the point moved `standoff` out. Returns the plane and the nearest distance.
+/// The plane a skin row with the particle at `x` reads on the surface `end` (the first `limit` triangles of
+/// `surface.triangles`), made on `at` for its point and normal, by brute force in f64 apart from the crate: the distance
+/// to every triangle, the candidates within `pick_band` of the nearest with their smoothstep weights, each one's Phong
+/// normal from the area-weighted vertex normals and point moved `standoff` out, and their weighted mean. Returns the plane
+/// and the nearest distance.
 fn brute_plane(
     surface: &SkinSurface,
     end: &[Vec3],
@@ -103,41 +102,51 @@ fn brute_plane(
     let d = |v: Vec3| DVec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z));
     let p = d(Vec3::from_array(x));
     let triangle = |pose: &[Vec3], t: usize| surface.triangles[t].map(|i| d(pose[i as usize]));
-    let (best, distance) = (0..limit)
-        .map(|t| (t, closest_point(p, triangle(end, t)).distance(p)))
-        .min_by(|a, b| quanta(a.1, surface).total_cmp(&quanta(b.1, surface)).then(a.0.cmp(&b.0)))
-        .unwrap();
-    let [a, b, c] = triangle(end, best);
-    // Barycentric weights of the closest point in the triangle.
-    let q = closest_point(p, [a, b, c]);
-    let (e1, e2, e) = (b - a, c - a, q - a);
-    let (d11, d12, d22, de1, de2) = (e1.dot(e1), e1.dot(e2), e2.dot(e2), e.dot(e1), e.dot(e2));
-    let den = d11 * d22 - d12 * d12;
-    let (v, w) = ((d22 * de1 - d12 * de2) / den, (d11 * de2 - d12 * de1) / den);
-    let u = 1.0 - v - w;
-    let vertex_normal = |pose: &[Vec3], vertex: u32| {
-        let mut sum = DVec3::ZERO;
-        for (t, corners) in surface.triangles.iter().enumerate().take(limit) {
-            if corners.contains(&vertex) {
-                let [a, b, c] = triangle(pose, t);
-                sum += (b - a).cross(c - a);
-            }
+    let distances: Vec<f64> = (0..limit).map(|t| closest_point(p, triangle(end, t)).distance(p)).collect();
+    let nearest = distances.iter().copied().fold(f64::INFINITY, f64::min);
+    let band = f64::from(surface.pick_band);
+    let (mut point, mut direction, mut total) = (DVec3::ZERO, DVec3::ZERO, 0.0);
+    for (t, &distance) in distances.iter().enumerate() {
+        let s = (1.0 - (distance - nearest) / band).clamp(0.0, 1.0);
+        let weight = s * s * (3.0 - 2.0 * s);
+        if weight <= 0.0 {
+            continue;
         }
-        sum.normalize()
-    };
-    let [a, b, c] = triangle(at, best);
-    let corners = surface.triangles[best];
-    let blend = vertex_normal(at, corners[0]) * u
-        + vertex_normal(at, corners[1]) * v
-        + vertex_normal(at, corners[2]) * w;
-    let normal = blend.normalize();
-    let point = a * u + b * v + c * w + normal * f64::from(standoff);
+        let [a, b, c] = triangle(end, t);
+        // Barycentric weights of the closest point in the triangle.
+        let q = closest_point(p, [a, b, c]);
+        let (e1, e2, e) = (b - a, c - a, q - a);
+        let (d11, d12, d22, de1, de2) = (e1.dot(e1), e1.dot(e2), e2.dot(e2), e.dot(e1), e.dot(e2));
+        let den = d11 * d22 - d12 * d12;
+        let (v, w) = ((d22 * de1 - d12 * de2) / den, (d11 * de2 - d12 * de1) / den);
+        let u = 1.0 - v - w;
+        let vertex_normal = |pose: &[Vec3], vertex: u32| {
+            let mut sum = DVec3::ZERO;
+            for (t, corners) in surface.triangles.iter().enumerate().take(limit) {
+                if corners.contains(&vertex) {
+                    let [a, b, c] = triangle(pose, t);
+                    sum += (b - a).cross(c - a);
+                }
+            }
+            sum.normalize()
+        };
+        let [a, b, c] = triangle(at, t);
+        let corners = surface.triangles[t];
+        let blend = vertex_normal(at, corners[0]) * u
+            + vertex_normal(at, corners[1]) * v
+            + vertex_normal(at, corners[2]) * w;
+        let normal = blend.normalize();
+        point += (a * u + b * v + c * w + normal * f64::from(standoff)) * weight;
+        direction += normal * weight;
+        total += weight;
+    }
+    let (point, normal) = (point / total, (direction / total).normalize());
     (
         (
             Vec3::new(point.x as f32, point.y as f32, point.z as f32),
             Vec3::new(normal.x as f32, normal.y as f32, normal.z as f32),
         ),
-        distance,
+        nearest,
     )
 }
 
@@ -189,7 +198,7 @@ fn matrices_that_do_not_make_a_pose_are_refused() {
 }
 
 /// One window of `name`'s stack from the identity pose to `mats`, and the planes its skin rows read against the brute
-/// force: the nearest triangle of the surface posed by `mats` to the particle where it was at the window's start, the
+/// force: the band of triangles nearest on the surface posed by `mats` to the particle where it was at the window's start, the
 /// start plane on the identity-posed surface, the end plane on the other. Returns how many rows picked a triangle other
 /// than the one nearest at rest (the pick followed the body).
 fn planes_follow_the_surface(name: &str, mats: [Skinning; JOINTS]) -> (usize, usize) {
@@ -242,7 +251,7 @@ fn planes_follow_the_surface(name: &str, mats: [Skinning; JOINTS]) -> (usize, us
 }
 
 #[test]
-fn a_skin_row_reads_the_nearest_triangle_of_the_surface_posed_at_the_windows_end() {
+fn a_skin_row_reads_the_band_of_triangles_nearest_on_the_surface_posed_at_the_windows_end() {
     for name in ["cape.glb", "skirt_cape.glb", "traveller.glb"] {
         let (checked, followed) = planes_follow_the_surface(name, core::array::from_fn(bent));
         println!(
@@ -663,8 +672,10 @@ fn turning_one_joint_at_a_time_moves_the_pins_and_the_skinned_vertices_as_the_gl
                     moved += (d > MIN_MOVE) as usize;
                 }
             }
-            // A skin row's plane is on the skin: its point less the standoff along its normal is a point of a triangle of
-            // the independently posed surface, and the normal is a unit vector.
+            // A skin row's plane is near the skin: its point less the standoff along its normal is within twice the
+            // standoff of a triangle of the independently posed surface (a row between two sheets of the skin in the
+            // band, a skirt's between the thighs, has the mean of two planes: 0.5 standoffs off, measured; a plane that
+            // is not on the skin is several), and the normal is a unit vector.
             let (_, end) = runtime.stack().layers()[i].window();
             for &(row, standoff) in cloth.stops.iter().step_by(6) {
                 let normal = Vec3::from_array(end.backstop_normal[row]);
@@ -687,8 +698,8 @@ fn turning_one_joint_at_a_time_moves_the_pins_and_the_skinned_vertices_as_the_gl
                     })
                     .fold(f64::INFINITY, f64::min);
                 assert!(
-                    nearest < f64::from(SKIN_TOL),
-                    "{name}: cloth {i} row {row}: its plane is {nearest} from the skin the glTF gives"
+                    nearest < 2.0 * f64::from(standoff),
+                    "{name}: cloth {i} row {row}: its plane is {nearest} from the skin the glTF gives, the standoff is {standoff}"
                 );
             }
         }

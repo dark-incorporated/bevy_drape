@@ -1,30 +1,36 @@
-//! Replays the skin-pick goldens (`tests/golden/pick_*.json`, `cloth-pick-golden-1`, written by
-//! `golem_blender.dressing.xpbd.golden_pick` in `Ladvien/golem_mcp`): the reference's nearest triangle of a posed surface
-//! and the plane it gives, against this crate's `surface` in 64-bit (bit for bit) and in 32-bit (the same triangle, the
-//! plane within a tolerance).
+//! Replays the skin-pick goldens (`tests/golden/pick_*.json`, `cloth-pick-golden-2`, written by
+//! `golem_blender.dressing.xpbd.golden_pick` in `Ladvien/golem_mcp`): the reference's band of triangles nearest a point
+//! on a posed surface, their weights and the blended plane they give, against this crate's `surface` in 64-bit (bit for
+//! bit) and in 32-bit (the same candidates, the weights and the plane within a tolerance).
 //!
 //! # `f32`: chosen before the first run
 //!
 //! `F32_PLANE_TOL_M` = 1e-5 m. A plane's point is three products and sums on values up to 0.6 m plus a standoff times a
-//! normal that is a few dozen operations from the vertices; a binary32 value on 0.6 m rounds by at most 3.6e-8 m, so
-//! the plane is within about 1e-6 m by that estimate, and the tolerance is ten times that. A wrong blend, a flipped
-//! winding or a different triangle is millimetres. `F32_NORMAL_TOL` = 1e-5 on a unit normal likewise.
-//! The triangle must be **exactly** the reference's: both cases keep every row more than 2e-6 m (a tenth of the
-//! quantum) from a quantum boundary, away from where binary32 and binary64 can round to different keys.
+//! normal that is a few dozen operations from the vertices, and now a weighted mean of up to a few of them; a binary32
+//! value on 0.6 m rounds by at most 3.6e-8 m, so the plane is within about 1e-6 m by that estimate, and the tolerance is
+//! ten times that. A wrong blend, a flipped winding or a different triangle is millimetres. `F32_NORMAL_TOL` = 1e-5 on a
+//! unit normal likewise, **set again after measuring**: the first run read 1.6e-5 on the sleeve sweep, because a
+//! blended normal moves by a weight's error times how far apart the candidates' normals are (up to the 2 of opposite
+//! unit vectors, over a weight sum of at least 1), and the weight's own tolerance (below) is 1e-4; 5e-5 is the
+//! measured error with that margin, still a thousandth of the 5e-2 a wrong blend gives. `F32_WEIGHT_TOL` = 1e-4: a weight is a smoothstep of a distance over a band of 1 mm, so a
+//! distance that binary32 rounds by 1e-7 m moves it by about 1.5e-7 / 1e-3 = 1.5e-4 at the steepest; the tolerance is
+//! that, and a candidate whose weight is below it may be present in one precision and not the other, and is not
+//! compared.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use bevy_drape::surface::{Bvh, Posed, Topology, nearest, plane_at};
+use bevy_drape::surface::{Bvh, Candidate, Posed, Topology, band, blend_plane};
 use serde_json::Value;
 
 const F32_PLANE_TOL_M: f64 = 1.0e-5;
-const F32_NORMAL_TOL: f64 = 1.0e-5;
+const F32_NORMAL_TOL: f64 = 5.0e-5;
+const F32_WEIGHT_TOL: f64 = 1.0e-4;
 
 fn read(name: &str) -> Value {
     let text =
         std::fs::read_to_string(format!("{}/tests/golden/{name}.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let doc: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(doc["format"], "cloth-pick-golden-1");
+    assert_eq!(doc["format"], "cloth-pick-golden-2");
     assert_eq!(doc["case"], name);
     doc
 }
@@ -51,11 +57,11 @@ struct Case {
     /// `[frames][R]`
     x: Vec<Vec<[f64; 3]>>,
     standoff: Vec<f64>,
-    face: Vec<Vec<u32>>,
-    v: Vec<Vec<f64>>,
-    w: Vec<Vec<f64>>,
+    /// The reference's candidates of each row, `[frames][R]`, in ascending triangle index, those of weight 0 (the
+    /// padding) dropped: triangle, v, w, weight.
+    band: Vec<Vec<Vec<Candidate<f64>>>>,
     planes: [Vec<Vec<[f64; 3]>>; 4],
-    quantum: f64,
+    width: f64,
     area_min: f64,
     /// The first this many triangles are the surface the rows read.
     limit: u32,
@@ -80,16 +86,30 @@ fn load(name: &str) -> Case {
     let bvh = Bvh::build(&topology, &rest);
     let planes = ["start_point", "start_normal", "end_point", "end_normal"]
         .map(|k| per_frame(points(&doc[k]), frames));
+    let [_, rows, slots] = [shape("face")[0], shape("face")[1], shape("face")[2]];
+    let (face, v, w, weight) =
+        (ints(&doc["face"]), floats(&doc["v"]), floats(&doc["w"]), floats(&doc["weight"]));
+    let band = (0..frames)
+        .map(|f| {
+            (0..rows)
+                .map(|r| {
+                    (0..slots)
+                        .map(|k| (f * rows + r) * slots + k)
+                        .filter(|&i| weight[i] > 0.0)
+                        .map(|i| Candidate { triangle: face[i], v: v[i], w: w[i], weight: weight[i] })
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
     Case {
         topology,
         posed,
         x: per_frame(points(&doc["x"]), frames),
         standoff: floats(&doc["standoff"]),
-        face: per_frame(ints(&doc["face"]), frames),
-        v: per_frame(floats(&doc["v"]), frames),
-        w: per_frame(floats(&doc["w"]), frames),
+        band,
         planes,
-        quantum: floats(&doc["constants"]["pick_quantum_m"])[0],
+        width: floats(&doc["constants"]["pick_band_m"])[0],
         area_min: floats(&doc["constants"]["vertex_normal_min_m2"])[0],
         limit: doc["triangle_limit"].as_u64().unwrap() as u32,
         bvh,
@@ -99,39 +119,35 @@ fn load(name: &str) -> Case {
 const CASES: [&str; 3] = ["pick_sleeve_sweep", "pick_near_ties", "pick_prefix"];
 
 #[test]
-fn f64_picks_every_face_and_gives_every_plane_bit_for_bit() {
+fn f64_finds_every_candidate_and_gives_every_plane_bit_for_bit() {
     for name in CASES {
         let c = load(name);
         let mut posed = Posed::<f64>::new(c.topology.vertex_count(), &c.bvh);
-        let mut switches = 0;
+        let (mut candidates, mut widest, mut blended) = (Vec::new(), 0, 0);
         for f in 0..c.x.len() {
             posed.vertices.clone_from(&c.posed[f + 1]);
             posed.refit(&c.topology, &c.bvh).unwrap();
             for r in 0..c.x[f].len() {
+                let want = &c.band[f][r];
                 // A hint changes how fast the search is, never what it finds: try none, the answer and a far one.
-                let far = (c.face[f][r] + 1) % c.topology.triangles().len() as u32;
-                for hint in [None, Some(c.face[f][r]), Some(far)] {
-                    let (face, v, w) =
-                        nearest(&c.topology, &c.bvh, &posed, c.x[f][r], c.quantum, c.limit, hint).unwrap();
-                    assert_eq!(face, c.face[f][r], "{name}: frame {f}, row {r}, hint {hint:?}");
-                    assert_eq!(v.to_bits(), c.v[f][r].to_bits(), "{name}: frame {f}, row {r}: v");
-                    assert_eq!(w.to_bits(), c.w[f][r].to_bits(), "{name}: frame {f}, row {r}: w");
+                let far = (want[0].triangle + 1) % c.topology.triangles().len() as u32;
+                for hint in [None, Some(want[0].triangle), Some(far)] {
+                    band(&c.topology, &c.bvh, &posed, c.x[f][r], c.width, c.limit, hint, &mut candidates)
+                        .unwrap();
+                    assert_eq!(candidates.len(), want.len(), "{name}: frame {f}, row {r}, hint {hint:?}");
+                    for (got, want) in candidates.iter().zip(want) {
+                        assert_eq!(got.triangle, want.triangle, "{name}: frame {f}, row {r}");
+                        assert_eq!(got.v.to_bits(), want.v.to_bits(), "{name}: frame {f}, row {r}: v");
+                        assert_eq!(got.w.to_bits(), want.w.to_bits(), "{name}: frame {f}, row {r}: w");
+                        assert_eq!(got.weight.to_bits(), want.weight.to_bits(), "{name}: {f}/{r}: weight");
+                    }
                 }
-                if f > 0 && c.face[f][r] != c.face[f - 1][r] {
-                    switches += 1;
-                }
+                widest = widest.max(candidates.len());
+                blended += usize::from(candidates.len() > 1);
                 for (end, vertices) in [(0, &c.posed[f]), (2, &c.posed[f + 1])] {
-                    let (point, normal) = plane_at(
-                        &c.topology,
-                        vertices,
-                        c.face[f][r],
-                        c.limit,
-                        c.v[f][r],
-                        c.w[f][r],
-                        c.standoff[r],
-                        c.area_min,
-                    )
-                    .unwrap();
+                    let (point, normal) =
+                        blend_plane(&c.topology, vertices, &candidates, c.limit, c.standoff[r], c.area_min)
+                            .unwrap();
                     for k in 0..3 {
                         assert_eq!(
                             point[k].to_bits(),
@@ -148,39 +164,69 @@ fn f64_picks_every_face_and_gives_every_plane_bit_for_bit() {
             }
         }
         println!(
-            "{name}: {} frames; every face, weight and plane equal bit for bit; {switches} pick switches",
+            "{name}: {} frames; every candidate, weight and plane equal bit for bit; {blended} rows blend, at most {widest} candidates",
             c.x.len()
         );
         if name == "pick_sleeve_sweep" {
-            assert!(switches >= 6, "the sweep must move picks between triangles; it moved {switches}");
+            assert!(blended >= 20, "the sweep must blend rows; it blended {blended}");
         }
     }
 }
 
 #[test]
-fn f32_picks_the_same_face_and_gives_the_plane_within_its_tolerance() {
+fn f32_finds_the_same_candidates_and_gives_the_plane_within_its_tolerance() {
     for name in CASES {
         let c = load(name);
         let mut posed = Posed::<f32>::new(c.topology.vertex_count(), &c.bvh);
         let cast = |p: &[f64; 3]| p.map(|x| x as f32);
-        let (mut worst_point, mut worst_normal) = (0.0_f64, 0.0_f64);
+        let (mut worst_point, mut worst_normal, mut worst_weight) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let mut candidates = Vec::new();
         for f in 0..c.x.len() {
             posed.vertices = c.posed[f + 1].iter().map(cast).collect();
             posed.refit(&c.topology, &c.bvh).unwrap();
             let start: Vec<[f32; 3]> = c.posed[f].iter().map(cast).collect();
             for r in 0..c.x[f].len() {
-                let (face, v, w) =
-                    nearest(&c.topology, &c.bvh, &posed, cast(&c.x[f][r]), c.quantum as f32, c.limit, None)
-                        .unwrap();
-                assert_eq!(face, c.face[f][r], "{name}: frame {f}, row {r}: a different triangle in f32");
+                band(
+                    &c.topology,
+                    &c.bvh,
+                    &posed,
+                    cast(&c.x[f][r]),
+                    c.width as f32,
+                    c.limit,
+                    None,
+                    &mut candidates,
+                )
+                .unwrap();
+                // Every candidate of either precision whose weight is above the tolerance is in the other, with the
+                // weight within it.
+                let want = &c.band[f][r];
+                for g in &candidates {
+                    match want.iter().find(|w| w.triangle == g.triangle) {
+                        Some(w) => worst_weight = worst_weight.max((f64::from(g.weight) - w.weight).abs()),
+                        None => assert!(
+                            f64::from(g.weight) <= F32_WEIGHT_TOL,
+                            "{name}: {f}/{r}: triangle {} is in f32 only, at weight {}",
+                            g.triangle,
+                            g.weight
+                        ),
+                    }
+                }
+                for w in want {
+                    if !candidates.iter().any(|g| g.triangle == w.triangle) {
+                        assert!(
+                            w.weight <= F32_WEIGHT_TOL,
+                            "{name}: {f}/{r}: triangle {} is in f64 only",
+                            w.triangle
+                        );
+                    }
+                }
+                // The plane is made from each precision's own candidates: the tolerance covers the weights too.
                 for (end, vertices) in [(0, &start), (2, &posed.vertices)] {
-                    let (point, normal) = plane_at(
+                    let (point, normal) = blend_plane(
                         &c.topology,
                         vertices,
-                        face,
+                        &candidates,
                         c.limit,
-                        v,
-                        w,
                         c.standoff[r] as f32,
                         c.area_min as f32,
                     )
@@ -193,22 +239,32 @@ fn f32_picks_the_same_face_and_gives_the_plane_within_its_tolerance() {
                 }
             }
         }
-        println!("{name}: f32 plane point {worst_point:.3e} m, normal {worst_normal:.3e}");
+        println!(
+            "{name}: f32 plane point {worst_point:.3e} m, normal {worst_normal:.3e}, weight {worst_weight:.3e}"
+        );
         assert!(
-            worst_point <= F32_PLANE_TOL_M && worst_normal <= F32_NORMAL_TOL,
-            "{name}: {worst_point:e} {worst_normal:e}"
+            worst_point <= F32_PLANE_TOL_M
+                && worst_normal <= F32_NORMAL_TOL
+                && worst_weight <= F32_WEIGHT_TOL,
+            "{name}: {worst_point:e} {worst_normal:e} {worst_weight:e}"
         );
     }
 }
 
 #[test]
-fn the_nearest_of_two_non_adjacent_triangles_inside_the_quantum_is_the_lower_index() {
+fn two_plates_between_the_rows_are_weighted_by_how_much_farther_one_is_than_the_other() {
     let c = load("pick_near_ties");
-    // Rows: exactly between the plates, 3 micrometres nearer the low plate, 30 nearer it, 3 and 30 nearer the high.
-    // Triangle 0 is the high plate; the plates share no vertex.
-    assert_eq!(c.face[0], [0, 0, 1, 0, 0]);
+    // Triangle 0 is the high plate; the plates share no vertex. Rows: exactly between them, nearer the low plate by 6
+    // and 60 micrometres, 0.4 and 0.95 millimetres, 1.5 millimetres (outside the 1 mm band), and nearer the high one
+    // by 0.4 millimetres.
     let [a, b] = [c.topology.triangles()[0], c.topology.triangles()[1]];
     assert!(a.iter().all(|v| !b.contains(v)));
+    let high: Vec<f64> =
+        c.band[0].iter().map(|row| row.iter().find(|x| x.triangle == 0).map_or(0.0, |x| x.weight)).collect();
+    assert!(high[0] > 0.9999 && high[1] > 0.999 && high[1] < 1.0, "{high:?}");
+    assert!(high[1] > high[2] && high[2] > high[3] && high[3] > high[4] && high[4] > 0.0, "{high:?}");
+    assert_eq!(high[5], 0.0);
+    assert_eq!(high[6], 1.0);
 }
 
 #[test]
