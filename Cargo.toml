@@ -75,6 +75,8 @@ required-features = ["bevy"]
 [[example]]
 name = "parity"
 required-features = ["bevy"]
+# Its judge (the bounds and the envelope) has unit tests: `cargo test` and nextest run them with the crate's own.
+test = true
 
 [[bench]]
 name = "step"
