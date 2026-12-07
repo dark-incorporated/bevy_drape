@@ -393,9 +393,15 @@ pub struct Candidate<T> {
 
 /// The candidates of the row at `p`: every triangle of the first `limit` of `posed` less than `band` further from `p`
 /// than the nearest one, in ascending triangle index, each with the weights of its nearest point and its band weight,
-/// put in `out` (cleared first). Exact: the nearest distance is found over the whole hierarchy, then every triangle in
-/// the band. Returns the nearest triangle with the lowest index (the next frame's `hint`: it only makes the search
+/// put in `out` (cleared first). Exact: the nearest distance and every triangle in the band are found over the whole
+/// hierarchy. Returns the nearest triangle with the lowest index (the next frame's `hint`: it only makes the search
 /// faster, never changes the answer), or `None` for a surface of no triangles below `limit`.
+///
+/// One walk finds both. The nearer child is visited first, and a box is skipped only when no triangle in it can be
+/// within `width` of the nearest found so far, which is never nearer than the nearest of all: so every triangle of
+/// the band is met. Each triangle met that close is kept with its distance, and those outside the band of the final
+/// nearest are dropped at the end. (Two walks, one for the nearest and one for the band, meet the same triangles
+/// twice: on the 4.0 fixtures, 18 to 52 triangles and 32 to 75 boxes a row each time, half of the stack's frame.)
 #[allow(clippy::too_many_arguments)]
 pub fn band<T: Real>(
     topology: &Topology,
@@ -408,36 +414,41 @@ pub fn band<T: Real>(
     out: &mut Vec<Candidate<T>>,
 ) -> Option<u32> {
     out.clear();
-    if bvh.nodes.is_empty() {
+    if bvh.nodes.is_empty() || bvh.nodes[0].lowest >= limit {
         return None;
     }
     let corners = |t: u32| topology.triangles[t as usize].map(|v| posed.vertices[v as usize]);
-    // The nearest distance.
     let mut nearest: Option<T> = None;
     if let Some(t) = hint.filter(|&t| t < limit) {
         let [a, b, c] = corners(t);
         nearest = Some(distance_to(p, a, b, c).0);
     }
-    let mut stack = [0_u32; MAX_DEPTH];
+    // Each entry is a node and its box's distance from `p`, which is kept so that it is computed once.
+    // The stack holds at most one more entry than the hierarchy is deep, and a hierarchy that halves its
+    // triangles at every split is at most 33 deep for the 2^32 triangles a `u32` can name.
+    let mut stack = [(0_u32, T::ZERO); MAX_DEPTH];
+    stack[0] = (0, box_gap(&posed.boxes[0], p));
     let mut top = 1;
     while top > 0 {
         top -= 1;
-        let node = bvh.nodes[stack[top] as usize];
-        if node.lowest >= limit {
-            continue;
-        }
+        let (index, gap) = stack[top];
         if let Some(best) = nearest
-            && box_gap(&posed.boxes[stack[top] as usize], p) > best
+            && gap >= best + width
         {
             continue;
         }
+        let node = bvh.nodes[index as usize];
         if node.count > 0 {
             for &t in &bvh.order[node.first as usize..(node.first + node.count) as usize] {
                 if t < limit {
                     let [a, b, c] = corners(t);
-                    let (d, _, _) = distance_to(p, a, b, c);
+                    let (d, v, w) = distance_to(p, a, b, c);
                     if nearest.is_none_or(|best| d < best) {
                         nearest = Some(d);
+                    }
+                    if nearest.is_some_and(|best| d < best + width) {
+                        // `weight` holds the distance until the nearest is known.
+                        out.push(Candidate { triangle: t, v, w, weight: d });
                     }
                 }
             }
@@ -445,45 +456,23 @@ pub fn band<T: Real>(
             let (l, r) = (node.left, node.right);
             let lk = box_gap(&posed.boxes[l as usize], p);
             let rk = box_gap(&posed.boxes[r as usize], p);
-            // The nearer child is popped first.
-            let (near, far) = if lk <= rk { (l, r) } else { (r, l) };
-            // The stack holds at most one more entry than the hierarchy is deep, and a hierarchy that halves its
-            // triangles at every split is at most 33 deep for the 2^32 triangles a `u32` can name.
-            stack[top] = far;
-            stack[top + 1] = near;
-            top += 2;
+            // The nearer child is popped first, so the nearest found falls fast.
+            let (near, far) = if lk <= rk { ((l, lk), (r, rk)) } else { ((r, rk), (l, lk)) };
+            for child in [far, near] {
+                if bvh.nodes[child.0 as usize].lowest < limit {
+                    stack[top] = child;
+                    top += 1;
+                }
+            }
         }
     }
     let nearest = nearest?;
-    // Every triangle in the band.
     let edge = nearest + width;
-    top = 1;
-    stack[0] = 0;
-    while top > 0 {
-        top -= 1;
-        let node = bvh.nodes[stack[top] as usize];
-        if node.lowest >= limit || box_gap(&posed.boxes[stack[top] as usize], p) >= edge {
-            continue;
-        }
-        if node.count > 0 {
-            for &t in &bvh.order[node.first as usize..(node.first + node.count) as usize] {
-                if t < limit {
-                    let [a, b, c] = corners(t);
-                    let (d, v, w) = distance_to(p, a, b, c);
-                    if d < edge {
-                        let weight = band_weight(d, nearest, width);
-                        if weight > T::ZERO {
-                            out.push(Candidate { triangle: t, v, w, weight });
-                        }
-                    }
-                }
-            }
-        } else {
-            stack[top] = node.right;
-            stack[top + 1] = node.left;
-            top += 2;
-        }
-    }
+    out.retain_mut(|c| {
+        let d = c.weight;
+        c.weight = band_weight(d, nearest, width);
+        d < edge && c.weight > T::ZERO
+    });
     out.sort_unstable_by_key(|c| c.triangle);
     out.iter().find(|c| c.weight >= T::ONE).map(|c| c.triangle)
 }
@@ -515,6 +504,56 @@ fn vertex_normal<T: Real>(
     Ok([total[0] / length, total[1] / length, total[2] / length])
 }
 
+/// The unit vertex normals ([`vertex_normal`]) of one pose of the surface over its first `limit` triangles, each
+/// computed the first time a plane asks for it and kept until the pose is written again ([`Normals::clear`]).
+///
+/// A row's candidates share corners with each other and with the rows next to it, so a frame asks for the same vertex
+/// many times: on the 4.0 fixtures 22 to 45 asks a row (3.6 to 7.6 candidates, 3 corners each, on 2 poses), each
+/// summing the 6 or so triangles round the vertex. A kept normal is the value [`vertex_normal`] gives, so a plane is
+/// the same bits either way; a vertex with no normal is not kept, and is refused again the next time it is asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Normals<T> {
+    limit: u32,
+    /// The generation of the pose: a vertex whose `stamp` is this has its normal in `normal`.
+    now: u32,
+    stamp: Vec<u32>,
+    normal: Vec<[T; 3]>,
+}
+
+impl<T: Real> Normals<T> {
+    /// No normal kept, for a surface of `vertices` vertices read below `limit`.
+    pub(crate) fn new(vertices: usize, limit: u32) -> Self {
+        Self { limit, now: 1, stamp: vec![0; vertices], normal: vec![[T::ZERO; 3]; vertices] }
+    }
+
+    /// Forgets every normal: the pose is about to be written.
+    pub(crate) fn clear(&mut self) {
+        self.now = self.now.wrapping_add(1);
+        if self.now == 0 {
+            self.stamp.fill(0);
+            self.now = 1;
+        }
+    }
+
+    /// The normal at `vertex` of `vertices`, the pose these normals are of.
+    fn get(
+        &mut self,
+        topology: &Topology,
+        vertices: &[[T; 3]],
+        vertex: u32,
+        area_min: T,
+    ) -> Result<[T; 3], SurfaceError> {
+        let v = vertex as usize;
+        if self.stamp[v] == self.now {
+            return Ok(self.normal[v]);
+        }
+        let normal = vertex_normal(topology, vertices, vertex, self.limit, area_min)?;
+        self.stamp[v] = self.now;
+        self.normal[v] = normal;
+        Ok(normal)
+    }
+}
+
 /// The plane of triangle `face` of the first `limit` of `vertices`' triangles at the weights `(v, w)`: the point of the
 /// triangle moved `standoff` out along the blended unit normal, and that normal.
 #[allow(clippy::too_many_arguments)]
@@ -528,11 +567,26 @@ pub fn plane_at<T: Real>(
     standoff: T,
     area_min: T,
 ) -> Result<([T; 3], [T; 3]), SurfaceError> {
+    plane_with(topology, vertices, face, v, w, standoff, &mut |vertex| {
+        vertex_normal(topology, vertices, vertex, limit, area_min)
+    })
+}
+
+/// [`plane_at`], with the corners' unit normals from `normal`.
+fn plane_with<T: Real>(
+    topology: &Topology,
+    vertices: &[[T; 3]],
+    face: u32,
+    v: T,
+    w: T,
+    standoff: T,
+    normal_at: &mut impl FnMut(u32) -> Result<[T; 3], SurfaceError>,
+) -> Result<([T; 3], [T; 3]), SurfaceError> {
     let corners = topology.triangles[face as usize];
     let [a, b, c] = corners.map(|i| vertices[i as usize]);
-    let n0 = vertex_normal(topology, vertices, corners[0], limit, area_min)?;
-    let n1 = vertex_normal(topology, vertices, corners[1], limit, area_min)?;
-    let n2 = vertex_normal(topology, vertices, corners[2], limit, area_min)?;
+    let n0 = normal_at(corners[0])?;
+    let n1 = normal_at(corners[1])?;
+    let n2 = normal_at(corners[2])?;
     let u = (T::ONE - v) - w;
     let blend: [T; 3] = core::array::from_fn(|k| (u * n0[k] + v * n1[k]) + w * n2[k]);
     let length = dot(blend, blend).sqrt();
@@ -554,11 +608,38 @@ pub fn blend_plane<T: Real>(
     standoff: T,
     area_min: T,
 ) -> Result<([T; 3], [T; 3]), SurfaceError> {
+    blend_with(topology, vertices, candidates, standoff, &mut |vertex| {
+        vertex_normal(topology, vertices, vertex, limit, area_min)
+    })
+}
+
+/// [`blend_plane`], with the vertex normals kept in `normals`, which are of `vertices` below their limit.
+pub(crate) fn blend_plane_kept<T: Real>(
+    topology: &Topology,
+    vertices: &[[T; 3]],
+    normals: &mut Normals<T>,
+    candidates: &[Candidate<T>],
+    standoff: T,
+    area_min: T,
+) -> Result<([T; 3], [T; 3]), SurfaceError> {
+    blend_with(topology, vertices, candidates, standoff, &mut |vertex| {
+        normals.get(topology, vertices, vertex, area_min)
+    })
+}
+
+/// [`blend_plane`], with the corners' unit normals from `normal`.
+fn blend_with<T: Real>(
+    topology: &Topology,
+    vertices: &[[T; 3]],
+    candidates: &[Candidate<T>],
+    standoff: T,
+    normal_at: &mut impl FnMut(u32) -> Result<[T; 3], SurfaceError>,
+) -> Result<([T; 3], [T; 3]), SurfaceError> {
     let mut point = [T::ZERO; 3];
     let mut direction = [T::ZERO; 3];
     let mut total = T::ZERO;
     for c in candidates {
-        let (at, normal) = plane_at(topology, vertices, c.triangle, limit, c.v, c.w, standoff, area_min)?;
+        let (at, normal) = plane_with(topology, vertices, c.triangle, c.v, c.w, standoff, normal_at)?;
         for k in 0..3 {
             point[k] = point[k] + c.weight * at[k];
             direction[k] = direction[k] + c.weight * normal[k];

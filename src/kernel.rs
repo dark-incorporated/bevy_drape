@@ -23,7 +23,7 @@ use crate::pose::{Pose, triangle_plane};
 use crate::real::Real;
 use crate::rig::{Rig, RigArrays, RigError};
 use crate::step::{ClothSim, State, StepError};
-use crate::surface::{self, Bvh, Posed, SurfaceError, Topology};
+use crate::surface::{self, Bvh, Normals, Posed, SurfaceError, Topology};
 use core::fmt;
 
 /// Why a stack cannot be built or stepped.
@@ -168,6 +168,8 @@ pub struct Layer<T: Real, C> {
     triangles: Vec<[u32; 3]>,
     /// The triangle each skin row picked last window, tried first in the next (the answer does not depend on it).
     hints: Vec<Option<u32>>,
+    /// The set of the skin surface's vertex normals the skin rows read: the one over as many triangles as they.
+    normal_set: usize,
     /// Positions and velocities of the particles.
     pub state: State<T>,
     /// The body's pose at the start of the next window (at the end of the last one, after [`Kernel::advance`]).
@@ -213,6 +215,9 @@ struct Skin<T: Real> {
     bvh: Bvh,
     prev: Posed<T>,
     next: Posed<T>,
+    /// The vertex normals of `prev` and of `next`, one set for each count of triangles a cloth reads.
+    prev_normals: Vec<Normals<T>>,
+    next_normals: Vec<Normals<T>>,
 }
 
 /// The cloths of a character in stepping order.
@@ -233,11 +238,17 @@ impl<T: Real, C> Kernel<T, C> {
     /// positions, with its poses at the origin.
     pub fn new(cloths: Vec<ClothInput<T, C>>, surface: Option<SurfaceInput<T>>) -> Result<Self, KernelError> {
         let reader = cloths.iter().position(|c| c.skin_rows.is_some());
+        let mut limits: Vec<u32> =
+            cloths.iter().filter_map(|c| c.skin_rows.as_ref().map(|b| b.surface_triangles)).collect();
+        limits.sort_unstable();
+        limits.dedup();
         let skin = match (reader, surface) {
             (Some(_), Some(file)) if !file.triangles.is_empty() => {
                 let topology = Topology::new(file.triangles, file.rest.len());
                 let bvh = Bvh::build(&topology, &file.rest);
                 let posed = Posed::new(file.rest.len(), &bvh);
+                let normals: Vec<Normals<T>> =
+                    limits.iter().map(|&limit| Normals::new(file.rest.len(), limit)).collect();
                 Some(Skin {
                     pick_band: file.pick_band,
                     normal_area_min: file.normal_area_min,
@@ -245,6 +256,8 @@ impl<T: Real, C> Kernel<T, C> {
                     bvh,
                     prev: posed.clone(),
                     next: posed,
+                    prev_normals: normals.clone(),
+                    next_normals: normals,
                 })
             }
             (Some(reader), _) => return Err(KernelError::NoSurface { cloth: cloths[reader].name.clone() }),
@@ -274,6 +287,10 @@ impl<T: Real, C> Kernel<T, C> {
                 cloth: cloth.cloth,
                 name: cloth.name,
                 hints: vec![None; cloth.skin_rows.as_ref().map_or(0, |b| b.rows.len())],
+                normal_set: cloth
+                    .skin_rows
+                    .as_ref()
+                    .map_or(0, |b| limits.partition_point(|&l| l < b.surface_triangles)),
                 skin_rows: cloth.skin_rows,
                 sim: ClothSim::new(rig),
                 state,
@@ -307,13 +324,19 @@ impl<T: Real, C> Kernel<T, C> {
     /// The skin surface's vertices at the start of the next window, to be written (`None` if no cloth reads the
     /// surface). [`Kernel::refit_prev`] must follow.
     pub fn prev_surface_mut(&mut self) -> Option<&mut [[T; 3]]> {
-        self.skin.as_mut().map(|s| s.prev.vertices.as_mut_slice())
+        self.skin.as_mut().map(|s| {
+            s.prev_normals.iter_mut().for_each(Normals::clear);
+            s.prev.vertices.as_mut_slice()
+        })
     }
 
     /// The skin surface's vertices at the end of the next window, to be written (`None` if no cloth reads the
     /// surface). [`Kernel::refit_next`] must follow.
     pub fn next_surface_mut(&mut self) -> Option<&mut [[T; 3]]> {
-        self.skin.as_mut().map(|s| s.next.vertices.as_mut_slice())
+        self.skin.as_mut().map(|s| {
+            s.next_normals.iter_mut().for_each(Normals::clear);
+            s.next.vertices.as_mut_slice()
+        })
     }
 
     /// The skin surface's vertices at the start of the next window.
@@ -350,6 +373,7 @@ impl<T: Real, C> Kernel<T, C> {
         }
         if let Some(skin) = &mut self.skin {
             core::mem::swap(&mut skin.prev, &mut skin.next);
+            core::mem::swap(&mut skin.prev_normals, &mut skin.next_normals);
         }
     }
 
@@ -366,8 +390,9 @@ impl<T: Real, C> Kernel<T, C> {
             let layer = &mut rest[0];
             layer.start.clone_from(&layer.prev);
             layer.end.clone_from(&layer.next);
-            if let (Some(b), Some(skin)) = (&layer.skin_rows, &self.skin) {
+            if let (Some(b), Some(skin)) = (&layer.skin_rows, &mut self.skin) {
                 let arrays = layer.sim.rig().arrays();
+                let set = layer.normal_set;
                 for (k, &row) in b.rows.iter().enumerate() {
                     let p = self.before[i][arrays.backstop_particle[row as usize] as usize];
                     let hint = layer.hints[k];
@@ -388,22 +413,22 @@ impl<T: Real, C> Kernel<T, C> {
                     let area = skin.normal_area_min;
                     let fault = |error| KernelError::Pick { cloth: layer.name.clone(), error };
                     let standoff = b.standoff[k];
-                    let (point, normal) = surface::blend_plane(
+                    let (point, normal) = surface::blend_plane_kept(
                         &skin.topology,
                         &skin.prev.vertices,
+                        &mut skin.prev_normals[set],
                         &self.candidates,
-                        b.surface_triangles,
                         standoff,
                         area,
                     )
                     .map_err(fault)?;
                     layer.start.backstop_position[row as usize] = point;
                     layer.start.backstop_normal[row as usize] = normal;
-                    let (point, normal) = surface::blend_plane(
+                    let (point, normal) = surface::blend_plane_kept(
                         &skin.topology,
                         &skin.next.vertices,
+                        &mut skin.next_normals[set],
                         &self.candidates,
-                        b.surface_triangles,
                         standoff,
                         area,
                     )

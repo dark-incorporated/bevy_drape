@@ -13,8 +13,9 @@
 //!   and their `Transform`s), plus the propagation of those `Transform`s. (The GPU skinning that draws the garment
 //!   is Bevy's, and a headless app has none.)
 //!
-//! Each figure is the best of [`REPEATS`] runs of [`FRAMES`] frames after [`WARMUP_FRAMES`] warm-up frames, with the
-//! median beside it: the machine runs other jobs, and the best is the figure they touch least.
+//! Each figure is the median and the 95th percentile of the time of each of [`REPEATS`] x [`FRAMES`] frames, after
+//! [`WARMUP_FRAMES`] warm-up frames: the machine runs other jobs, and the median is the figure they touch least. Under
+//! each stack row are the sizes its cost scales with (see the README's § Cost).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
 
@@ -50,25 +51,23 @@ fn sway(frame: usize) -> f32 {
     SWAY * (core::f32::consts::TAU * SWAY_HZ * frame as f32 / 60.0).sin()
 }
 
-/// Best and median of `REPEATS` runs, milliseconds per frame.
+/// The median and the 95th percentile of the frames' times, milliseconds.
 fn measure(mut run: impl FnMut(usize)) -> (f64, f64) {
     let mut frame = 0;
     for _ in 0..WARMUP_FRAMES {
         run(frame);
         frame += 1;
     }
-    let mut runs: Vec<f64> = (0..REPEATS)
+    let mut times: Vec<f64> = (0..REPEATS * FRAMES)
         .map(|_| {
             let start = Instant::now();
-            for _ in 0..FRAMES {
-                run(frame);
-                frame += 1;
-            }
-            start.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64
+            run(frame);
+            frame += 1;
+            start.elapsed().as_secs_f64() * 1000.0
         })
         .collect();
-    runs.sort_by(f64::total_cmp);
-    (runs[0], runs[REPEATS / 2])
+    times.sort_by(f64::total_cmp);
+    (times[times.len() / 2], times[times.len() * 95 / 100])
 }
 
 fn file(name: &str) -> export::ClothFile {
@@ -192,7 +191,7 @@ fn frame_ms(file: &str, run: Run) -> (f64, f64) {
 }
 
 fn main() {
-    println!("{:<34} {:>12} {:>12}", "per character, per 60 Hz frame", "best ms", "median ms");
+    println!("{:<34} {:>12} {:>12}", "per character, per 60 Hz frame", "median ms", "p95 ms");
     let skirt_cape = file("skirt_cape.glb");
     let cape = file("cape.glb");
     let traveller = file("traveller.glb");
@@ -217,24 +216,32 @@ fn main() {
     ];
     for (name, cloths, surface) in rows {
         let bones: usize = cloths.iter().map(|c| c.bones.len()).sum();
-        let ((best, median), (fit_best, fit_median)) = stack_ms(cloths.to_vec(), surface.clone());
-        println!("{name:<34} {best:>12.3} {median:>12.3}");
+        let skin_rows: usize = cloths.iter().map(|c| c.backstop.as_ref().map_or(0, |b| b.rows.len())).sum();
+        let free = |c: &export::FileCloth| c.rig.inverse_mass.iter().filter(|&&w| w > 0.0).count();
+        let pairs: usize = cloths.iter().map(|c| c.rig.capsule_radius_m.len() * free(c)).sum();
+        let (vertices, triangles) =
+            surface.as_ref().map_or((0, 0), |s| (s.position.len(), s.triangles.len()));
+        let ((median, p95), (fit_median, fit_p95)) = stack_ms(cloths.to_vec(), surface.clone());
+        println!("{name:<34} {median:>12.3} {p95:>12.3}");
+        println!(
+            "  skin rows {skin_rows}, surface {vertices} vertices / {triangles} triangles, capsule-particle pairs {pairs}"
+        );
         let fit = format!("  bones: {bones}");
-        println!("{fit:<34} {fit_best:>12.3} {fit_median:>12.3}");
+        println!("{fit:<34} {fit_median:>12.3} {fit_p95:>12.3}");
     }
     for (name, glb) in
         [("cape", "cape.glb"), ("skirt + cape", "skirt_cape.glb"), ("traveller", "traveller.glb")]
     {
-        let (with_b, with_m) = frame_ms(glb, Run::Plugin);
-        let (base_b, base_m) = frame_ms(glb, Run::Bare);
-        let (still_b, still_m) = frame_ms(glb, Run::Undriven);
-        let row = |what: &str, best: f64, median: f64| {
-            println!("{:<34} {best:>12.3} {median:>12.3}", format!("frame: {name}, {what}"));
+        let (with_m, with_p) = frame_ms(glb, Run::Plugin);
+        let (base_m, base_p) = frame_ms(glb, Run::Bare);
+        let (still_m, still_p) = frame_ms(glb, Run::Undriven);
+        let row = |what: &str, median: f64, p95: f64| {
+            println!("{:<34} {median:>12.3} {p95:>12.3}", format!("frame: {name}, {what}"));
         };
-        row("plugin", with_b, with_m);
-        row("no plugin", base_b, base_m);
-        row("plugin adds", with_b - base_b, with_m - base_m);
-        row("plugin, no Drive", still_b, still_m);
-        row("Drive adds", with_b - still_b, with_m - still_m);
+        row("plugin", with_m, with_p);
+        row("no plugin", base_m, base_p);
+        row("plugin adds", with_m - base_m, with_p - base_p);
+        row("plugin, no Drive", still_m, still_p);
+        row("Drive adds", with_m - still_m, with_p - still_p);
     }
 }
