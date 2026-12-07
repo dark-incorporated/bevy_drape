@@ -17,9 +17,9 @@
 //!    along the normal ([`plane_at`]);
 //! 5. the row's normal `b` is the weighted mean of the candidates' normals, normalised;
 //! 6. each candidate is a wall, its plane at the standoff (point `p_i`, normal `n_i`); its offset along `b` is where the
-//!    line from the particle `x` along `-b` meets that plane, `d_i = b.x - n_i.(x - p_i) / c_i` with
-//!    `c_i = max(n_i.b, GROOVE_COSINE_MIN)`; the mean is `m = sum w_i d_i / sum w_i` and the row's offset
-//!    `d = m + max(0, max_i w_i (d_i - m))`, the candidates in ascending triangle index ([`blend_plane`]);
+//!    line from the particle `x` along `-b` meets that plane, `d_i = b.x - n_i.(x - p_i) / max(c_i, GROOVE_COSINE_MIN)`
+//!    with `c_i = n_i.b`; its share is `u_i = w_i f(c_i)` (below); the mean is `m = sum u_i d_i / sum u_i` and the row's
+//!    offset `d = m + max(0, max_i u_i (d_i - m))`, the candidates in ascending triangle index ([`blend_plane`]);
 //! 7. the row's plane has the normal `b` and the point `q + (d - b.q) b`, `q` the weighted mean of the candidates'
 //!    points: the mean point moved along the normal onto the offset;
 //! 8. the start plane is the same candidates at the same weights on the surface posed at the frame's start, for the
@@ -34,8 +34,14 @@
 //! weights, so a triangle entering the band at weight 0 could make the plane jump; a bound relaxed by
 //! `pickBand (1 - w) / w` is continuous on paper but moved the plane 104.6 mm for a 10 micrometre step of a particle
 //! between two plates 0.2 m apart, against 6.8 mm for this form and 3.4 mm for the mean point. A wall more than 75
-//! degrees from `b` is taken at 75 degrees, so every `d_i` is finite; where such walls hold the plane above the particle
-//! higher than the walls within 75 degrees alone would, the row is refused ([`SurfaceError::GrooveTooNarrow`]).
+//! degrees from `b` is taken at 75 degrees, so every `d_i` is finite, and its share of the offset fades with its cosine,
+//! `u_i = w_i f(c_i)`: `f` is 1 from 75 degrees in, the smoothstep of `c / GROOVE_COSINE_MIN` to 0 at 90 degrees, and 0
+//! beyond. A wall facing across or against `b` (the far thigh across the gap between the legs, picked into a skirt
+//! row's band) is not a wall of this row's groove: at 75 degrees its `d_i` would push the particle toward it. The fade
+//! keeps the plane continuous as a wall turns. `m` and the maximum take the shares (`m = sum u_i d_i / sum u_i`,
+//! `d = m + max(0, max_i u_i (d_i - m))`); `b` and `q` keep the band's weights. `sum u_i > 0` whenever `b` exists:
+//! `sum w_i c_i = b.(sum w_i n_i) = |sum w_i n_i| > 0` (else [`SurfaceError::NoBlendedNormal`]), so some wall has
+//! `c_i > 0`. Every term is linear in the standoff.
 //!
 //! The plane is a continuous function of the particle's position, so a held pose cannot settle into a cycle between two
 //! triangles that are nearly as far (the rule that took one nearest triangle did, at 0.01 to 0.15 mm a frame).
@@ -58,8 +64,7 @@ const MAX_DEPTH: usize = 40;
 /// `SMOOTH_NORMAL_MIN`.
 pub const SMOOTH_NORMAL_MIN: f64 = 1.0e-3;
 /// The cosine between a wall's normal and the row's normal below which the wall is taken at this cosine, so that its
-/// offset stays finite, and below which walls that set a plane pushing the particle are refused
-/// ([`SurfaceError::GrooveTooNarrow`]). From `Ladvien/golem_mcp` issue 321: in a V-groove both walls are `psi / 2` from
+/// offset stays finite, and its share of the offset fades, to 0 at 90 degrees. From `Ladvien/golem_mcp` issue 321: in a V-groove both walls are `psi / 2` from
 /// the row's normal, and `psi` over 150 degrees is a slot too narrow for one plane. cos(75 degrees), written out as
 /// the reference's `GROOVE_COSINE_MIN` is, so the two are the same bits.
 pub const GROOVE_COSINE_MIN: f64 = 0.258_819_045_102_520_74;
@@ -88,13 +93,6 @@ pub enum SurfaceError {
         /// The lowest-indexed triangle of the band.
         triangle: u32,
     },
-    /// The row's plane would push its particle, held there by walls more than 75 degrees from its normal higher than
-    /// the walls within 75 degrees alone would hold it: a slot too narrow for one plane to stand off every side
-    /// ([`GROOVE_COSINE_MIN`]).
-    GrooveTooNarrow {
-        /// The lowest-indexed triangle of the band.
-        triangle: u32,
-    },
 }
 
 impl fmt::Display for SurfaceError {
@@ -113,13 +111,6 @@ impl fmt::Display for SurfaceError {
                 write!(
                     f,
                     "skin surface triangle {triangle} has no blended normal: its candidates' normals oppose"
-                )
-            }
-            Self::GrooveTooNarrow { triangle } => {
-                write!(
-                    f,
-                    "skin surface triangle {triangle}'s row is in a slot too narrow for one plane: walls more than 75 \
-                     degrees from its normal would push the particle"
                 )
             }
         }
@@ -637,13 +628,13 @@ fn plane_with<T: Real>(
 }
 
 /// One candidate of a row as a wall while its plane is made: its plane's point and normal, then its offset along the
-/// row's normal and whether it is within 75 degrees of it ([`GROOVE_COSINE_MIN`]).
+/// row's normal and its share of the offset (its weight faded by its cosine to the normal, [`GROOVE_COSINE_MIN`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Wall<T> {
     at: [T; 3],
     normal: [T; 3],
     offset: T,
-    wide: bool,
+    share: T,
 }
 
 /// The row's plane on `vertices` for the particle at `p` (steps 5 to 7 of the module's list): the normal is the
@@ -705,7 +696,7 @@ fn blend_with<T: Real>(
             direction[k] = direction[k] + c.weight * normal[k];
         }
         total = total + c.weight;
-        walls.push(Wall { at, normal, offset: T::ZERO, wide: false });
+        walls.push(Wall { at, normal, offset: T::ZERO, share: T::ZERO });
     }
     for k in 0..3 {
         point[k] = point[k] / total;
@@ -717,45 +708,39 @@ fn blend_with<T: Real>(
     }
     let normal = [direction[0] / length, direction[1] / length, direction[2] / length];
     // Each wall's offset along the row's normal: where the line from the particle along `-normal` meets the wall's
-    // plane, the wall's cosine clamped at `GROOVE_COSINE_MIN` so that it is finite.
+    // plane, the wall's cosine clamped at `GROOVE_COSINE_MIN` so that it is finite; and its share, its weight faded by
+    // the smoothstep of its cosine over `GROOVE_COSINE_MIN`, to 0 at 90 degrees.
     let height = dot(normal, p);
     let least = T::from_f64(GROOVE_COSINE_MIN);
     let mut weighted = T::ZERO;
-    let mut weighted_wide = T::ZERO;
-    let mut total_wide = T::ZERO;
+    let mut shares = T::ZERO;
     for (c, wall) in candidates.iter().zip(walls.iter_mut()) {
         let cosine = dot(wall.normal, normal);
-        wall.wide = cosine >= least;
         let clamped = if cosine < least { least } else { cosine };
         wall.offset = height - dot(wall.normal, sub(p, wall.at)) / clamped;
-        weighted = weighted + c.weight * wall.offset;
-        if wall.wide {
-            weighted_wide = weighted_wide + c.weight * wall.offset;
-            total_wide = total_wide + c.weight;
-        }
+        let fade = if cosine <= T::ZERO {
+            T::ZERO
+        } else if cosine >= least {
+            T::ONE
+        } else {
+            let t = cosine / least;
+            t * t * (T::from_f64(3.0) - T::from_f64(2.0) * t)
+        };
+        wall.share = c.weight * fade;
+        weighted = weighted + wall.share * wall.offset;
+        shares = shares + wall.share;
     }
-    // The offset `m + max(0, max_i w_i (d_i - m))`, of every wall and of the wide walls alone.
-    let mean = weighted / total;
-    let mean_wide = weighted_wide / total_wide;
+    // The offset `m + max(0, max_i u_i (d_i - m))`. `shares` is not 0: the weights times the cosines sum to the length
+    // of the weighted sum of the normals, which is not 0 (checked above), so some wall has a positive cosine.
+    let mean = weighted / shares;
     let mut excess = T::ZERO;
-    let mut excess_wide = T::ZERO;
-    for (c, wall) in candidates.iter().zip(walls.iter()) {
-        let rise = c.weight * (wall.offset - mean);
+    for wall in walls.iter() {
+        let rise = wall.share * (wall.offset - mean);
         if rise > excess {
             excess = rise;
         }
-        if wall.wide {
-            let rise = c.weight * (wall.offset - mean_wide);
-            if rise > excess_wide {
-                excess_wide = rise;
-            }
-        }
     }
     let offset = mean + excess;
-    // The plane pushes the particle, and the narrow walls hold it there higher than the wide walls alone would.
-    if offset > height && (total_wide <= T::ZERO || offset > mean_wide + excess_wide) {
-        return Err(SurfaceError::GrooveTooNarrow { triangle: first });
-    }
     let shift = offset - dot(normal, point);
     Ok(([point[0] + shift * normal[0], point[1] + shift * normal[1], point[2] + shift * normal[2]], normal))
 }

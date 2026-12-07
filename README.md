@@ -171,8 +171,7 @@ ERROR bevy_drape::gltf: broken.glb: DARKINC_xpbd_cloth is ignored: cloth "garmen
   candidate's plane, `golem_mcp` issue 321; until 4.0 the mean point stood up to 2.8 standoffs off an armpit). The
   start plane is the same triangles and weights on the surface at the frame's start. The plane is continuous in the
   particle's position, so a cloth held against two triangles that are nearly as far cannot cycle between them. So a
-  sleeve that swings into a cape is found wherever it started. A triangle with no area in a pose, and a row in a slot
-  too narrow for one plane (walls more than 75 degrees off its normal would push the particle), are refused
+  sleeve that swings into a cape is found wherever it started. A triangle with no area in a pose is refused
   (`ClothError::Pick`), not skipped. The specification is the reference's README (`golem_mcp`, "The plane a skin row
   reads"). A row that reads a cloth below takes the plane over that cloth's triangle, as before.
 - **One stack, two precisions.** `kernel::Kernel<T, C>` is the stack's step: the skin pick, the reads of an inner
