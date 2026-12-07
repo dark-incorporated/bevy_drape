@@ -1,5 +1,5 @@
-//! What the integration tests share: an app that loads a fixture through Bevy's glTF loader, and the means to
-//! tamper with a fixture's JSON.
+//! What the integration tests share: an app that loads a fixture through Bevy's glTF loader, the means to tamper with a
+//! fixture's JSON, and a capture of the log.
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
@@ -12,9 +12,11 @@ use bevy::mesh::MeshPlugin;
 use bevy::prelude::{MinimalPlugins, Startup};
 use bevy::transform::TransformPlugin;
 use bevy::world_serialization::{WorldAssetRoot, WorldSerializationPlugin};
-use bevy_drape::{ClothPlugin, ClothRuntime, ClothTimestep};
+use bevy_drape::{ClothPlugin, ClothRuntime, ClothTimestep, GolemAttributes};
 use core::time::Duration;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// One frame at 60 Hz, seconds.
 pub const STEP_S: f32 = 1.0 / 60.0;
@@ -39,8 +41,14 @@ fn spawn(mut commands: Commands, assets: Res<AssetServer>, file: Res<ModelFile>,
     }
 }
 
-/// An app that spawns `file` (relative to `dir`) `copies` times, with the cloth plugin on a fixed 60 Hz step.
+/// An app that spawns `file` (relative to `dir`) `copies` times, with the cloth plugin on a fixed 60 Hz step and golem's
+/// vertex attributes registered, as a game loads golem's files.
 pub fn app_in(dir: &Path, file: &str, copies: usize, timestep: ClothTimestep) -> App {
+    app_loading(dir, file, copies, timestep, GltfPlugin::default().with_golem_attributes())
+}
+
+/// [`app_in`] with the glTF plugin given.
+pub fn app_loading(dir: &Path, file: &str, copies: usize, timestep: ClothTimestep, gltf: GltfPlugin) -> App {
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -48,7 +56,7 @@ pub fn app_in(dir: &Path, file: &str, copies: usize, timestep: ClothTimestep) ->
         AssetPlugin { file_path: dir.to_string_lossy().into_owned(), ..Default::default() },
         MeshPlugin,
         ImagePlugin::default(),
-        GltfPlugin::default(),
+        gltf,
         WorldSerializationPlugin,
         ClothPlugin { timestep },
     ))

@@ -22,7 +22,7 @@ use bevy::mesh::MeshPlugin;
 use bevy::prelude::*;
 use bevy::transform::TransformPlugin;
 use bevy::world_serialization::{WorldAssetRoot, WorldSerializationPlugin};
-use bevy_drape::{ClothPlugin, ClothRuntime, ClothTimestep};
+use bevy_drape::{ClothPlugin, ClothRuntime, ClothTimestep, GolemAttributes};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -59,7 +59,7 @@ fn main() {
         AssetPlugin { file_path: glb.parent().unwrap().to_string_lossy().into_owned(), ..Default::default() },
         MeshPlugin,
         ImagePlugin::default(),
-        GltfPlugin::default(),
+        GltfPlugin::default().with_golem_attributes(),
         WorldSerializationPlugin,
         ClothPlugin { timestep: ClothTimestep::Fixed(FRAME_S) },
     ))

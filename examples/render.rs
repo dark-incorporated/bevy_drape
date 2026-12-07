@@ -40,7 +40,7 @@ use bevy::{
     app::{AppExit, ScheduleRunnerPlugin},
     camera::RenderTarget,
     core_pipeline::tonemapping::{DebandDither, Tonemapping},
-    gltf::GltfMaterialName,
+    gltf::{GltfMaterialName, GltfPlugin},
     mesh::{VertexAttributeValues, skinning::SkinnedMesh},
     prelude::*,
     render::{
@@ -50,7 +50,7 @@ use bevy::{
     window::ExitCondition,
     world_serialization::WorldAssetRoot,
 };
-use bevy_drape::{ClothPlugin, ClothRuntime, ClothTimestep};
+use bevy_drape::{ClothPlugin, ClothRuntime, ClothTimestep, GolemAttributes};
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -180,6 +180,7 @@ fn main() {
         .add_plugins(
             DefaultPlugins
                 .set(AssetPlugin { file_path: dir.to_string_lossy().into_owned(), ..default() })
+                .set(GltfPlugin::default().with_golem_attributes())
                 .set(WindowPlugin {
                     primary_window: None,
                     exit_condition: ExitCondition::DontExit,

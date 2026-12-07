@@ -93,6 +93,10 @@ name = "export"
 required-features = ["bevy"]
 
 [[test]]
+name = "golem_attributes"
+required-features = ["bevy"]
+
+[[test]]
 name = "headless"
 required-features = ["bevy"]
 
