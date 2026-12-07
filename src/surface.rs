@@ -15,9 +15,33 @@
 //!    (each the normalised sum of the area-weighted normals of the triangles around the vertex, in ascending index),
 //!    normalised (Phong, DOI 10.1145/360825.360839), and its point that point of the triangle moved `standoff` out
 //!    along the normal ([`plane_at`]);
-//! 5. the row's plane is the weighted mean of the candidates' points and of their normals, the candidates in
-//!    ascending triangle index, the normal then normalised ([`blend_plane`]);
-//! 6. the start plane is the same candidates at the same weights on the surface posed at the frame's start.
+//! 5. the row's normal `b` is the weighted mean of the candidates' normals, normalised;
+//! 6. each candidate is a wall, its plane at the standoff (point `p_i`, normal `n_i`); its offset along `b` is where the
+//!    line from the particle `x` along `-b` meets that plane, `d_i = b.x - n_i.(x - p_i) / max(c_i, GROOVE_COSINE_MIN)`
+//!    with `c_i = n_i.b`; its share is `u_i = w_i f(c_i)` (below); the mean is `m = sum u_i d_i / sum u_i` and the row's
+//!    offset `d = m + max(0, max_i u_i (d_i - m))`, the candidates in ascending triangle index ([`blend_plane`]);
+//! 7. the row's plane has the normal `b` and the point `q + (d - b.q) b`, `q` the weighted mean of the candidates'
+//!    points: the mean point moved along the normal onto the offset;
+//! 8. the start plane is the same candidates at the same weights on the surface posed at the frame's start, for the
+//!    same particle position.
+//!
+//! The offset is `Ladvien/golem_mcp` issue 321's (spec 4.1). The plane until 4.0 was the mean point itself, which in a
+//! groove of walls `psi` apart stands `(h - s) sin^2(psi/2)` farther off each wall than the standoff `s` for a particle
+//! `h` off them (22.8 mm on regular_male's cape in its armpit, 27.8 on nora's, for `s` = 10 mm). The issue's
+//! construction is `d = max_i d_i`: the plane's point nearest the particle stands `s` off every wall. This deviates
+//! from that literal maximum on purpose: a candidate raises the plane above the mean by its weight times its excess,
+//! so at full weight it is the issue's maximum and at weight 0 it adds nothing. The literal maximum ignores the
+//! weights, so a triangle entering the band at weight 0 could make the plane jump; a bound relaxed by
+//! `pickBand (1 - w) / w` is continuous on paper but moved the plane 104.6 mm for a 10 micrometre step of a particle
+//! between two plates 0.2 m apart, against 6.8 mm for this form and 3.4 mm for the mean point. A wall more than 75
+//! degrees from `b` is taken at 75 degrees, so every `d_i` is finite, and its share of the offset fades with its cosine,
+//! `u_i = w_i f(c_i)`: `f` is 1 from 75 degrees in, the smoothstep of `c / GROOVE_COSINE_MIN` to 0 at 90 degrees, and 0
+//! beyond. A wall facing across or against `b` (the far thigh across the gap between the legs, picked into a skirt
+//! row's band) is not a wall of this row's groove: at 75 degrees its `d_i` would push the particle toward it. The fade
+//! keeps the plane continuous as a wall turns. `m` and the maximum take the shares (`m = sum u_i d_i / sum u_i`,
+//! `d = m + max(0, max_i u_i (d_i - m))`); `b` and `q` keep the band's weights. `sum u_i > 0` whenever `b` exists:
+//! `sum w_i c_i = b.(sum w_i n_i) = |sum w_i n_i| > 0` (else [`SurfaceError::NoBlendedNormal`]), so some wall has
+//! `c_i > 0`. Every term is linear in the standoff.
 //!
 //! The plane is a continuous function of the particle's position, so a held pose cannot settle into a cycle between two
 //! triangles that are nearly as far (the rule that took one nearest triangle did, at 0.01 to 0.15 mm a frame).
@@ -39,6 +63,11 @@ const MAX_DEPTH: usize = 40;
 /// 179.9 degrees: the surface folds back on itself there and has no smooth normal. The reference's
 /// `SMOOTH_NORMAL_MIN`.
 pub const SMOOTH_NORMAL_MIN: f64 = 1.0e-3;
+/// The cosine between a wall's normal and the row's normal below which the wall is taken at this cosine, so that its
+/// offset stays finite, and its share of the offset fades, to 0 at 90 degrees. From `Ladvien/golem_mcp` issue 321: in a V-groove both walls are `psi / 2` from
+/// the row's normal, and `psi` over 150 degrees is a slot too narrow for one plane. cos(75 degrees), written out as
+/// the reference's `GROOVE_COSINE_MIN` is, so the two are the same bits.
+pub const GROOVE_COSINE_MIN: f64 = 0.258_819_045_102_520_74;
 
 /// Why a pose of the surface gives no plane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -598,43 +627,65 @@ fn plane_with<T: Real>(
     Ok((point, normal))
 }
 
-/// The row's plane on `vertices`: the weighted mean, in candidate order, of its candidates' planes' points and normals
-/// ([`plane_at`]), the normal then normalised. `candidates` is not empty.
+/// One candidate of a row as a wall while its plane is made: its plane's point and normal, then its offset along the
+/// row's normal and its share of the offset (its weight faded by its cosine to the normal, [`GROOVE_COSINE_MIN`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Wall<T> {
+    at: [T; 3],
+    normal: [T; 3],
+    offset: T,
+    share: T,
+}
+
+/// The row's plane on `vertices` for the particle at `p` (steps 5 to 7 of the module's list): the normal is the
+/// weighted mean of the candidates' normals, normalised, and the point the weighted mean of their points moved along
+/// it onto the groove offset. `candidates` is not empty.
+#[allow(clippy::too_many_arguments)]
 pub fn blend_plane<T: Real>(
     topology: &Topology,
     vertices: &[[T; 3]],
     candidates: &[Candidate<T>],
     limit: u32,
     standoff: T,
+    p: [T; 3],
     area_min: T,
 ) -> Result<([T; 3], [T; 3]), SurfaceError> {
-    blend_with(topology, vertices, candidates, standoff, &mut |vertex| {
+    let mut walls = Vec::with_capacity(candidates.len());
+    blend_with(topology, vertices, candidates, standoff, p, &mut walls, &mut |vertex| {
         vertex_normal(topology, vertices, vertex, limit, area_min)
     })
 }
 
-/// [`blend_plane`], with the vertex normals kept in `normals`, which are of `vertices` below their limit.
+/// [`blend_plane`], with the vertex normals kept in `normals`, which are of `vertices` below their limit, and `walls`
+/// the caller's room for the candidates' walls.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn blend_plane_kept<T: Real>(
     topology: &Topology,
     vertices: &[[T; 3]],
     normals: &mut Normals<T>,
     candidates: &[Candidate<T>],
     standoff: T,
+    p: [T; 3],
+    walls: &mut Vec<Wall<T>>,
     area_min: T,
 ) -> Result<([T; 3], [T; 3]), SurfaceError> {
-    blend_with(topology, vertices, candidates, standoff, &mut |vertex| {
+    blend_with(topology, vertices, candidates, standoff, p, walls, &mut |vertex| {
         normals.get(topology, vertices, vertex, area_min)
     })
 }
 
-/// [`blend_plane`], with the corners' unit normals from `normal`.
+/// [`blend_plane`], with the corners' unit normals from `normal`, the walls written to `walls` (cleared first).
 fn blend_with<T: Real>(
     topology: &Topology,
     vertices: &[[T; 3]],
     candidates: &[Candidate<T>],
     standoff: T,
+    p: [T; 3],
+    walls: &mut Vec<Wall<T>>,
     normal_at: &mut impl FnMut(u32) -> Result<[T; 3], SurfaceError>,
 ) -> Result<([T; 3], [T; 3]), SurfaceError> {
+    let first = candidates.first().map_or(0, |c| c.triangle);
+    walls.clear();
     let mut point = [T::ZERO; 3];
     let mut direction = [T::ZERO; 3];
     let mut total = T::ZERO;
@@ -645,6 +696,7 @@ fn blend_with<T: Real>(
             direction[k] = direction[k] + c.weight * normal[k];
         }
         total = total + c.weight;
+        walls.push(Wall { at, normal, offset: T::ZERO, share: T::ZERO });
     }
     for k in 0..3 {
         point[k] = point[k] / total;
@@ -652,7 +704,43 @@ fn blend_with<T: Real>(
     }
     let length = dot(direction, direction).sqrt();
     if !length.is_finite() || length < T::from_f64(SMOOTH_NORMAL_MIN) {
-        return Err(SurfaceError::NoBlendedNormal { triangle: candidates.first().map_or(0, |c| c.triangle) });
+        return Err(SurfaceError::NoBlendedNormal { triangle: first });
     }
-    Ok((point, [direction[0] / length, direction[1] / length, direction[2] / length]))
+    let normal = [direction[0] / length, direction[1] / length, direction[2] / length];
+    // Each wall's offset along the row's normal: where the line from the particle along `-normal` meets the wall's
+    // plane, the wall's cosine clamped at `GROOVE_COSINE_MIN` so that it is finite; and its share, its weight faded by
+    // the smoothstep of its cosine over `GROOVE_COSINE_MIN`, to 0 at 90 degrees.
+    let height = dot(normal, p);
+    let least = T::from_f64(GROOVE_COSINE_MIN);
+    let mut weighted = T::ZERO;
+    let mut shares = T::ZERO;
+    for (c, wall) in candidates.iter().zip(walls.iter_mut()) {
+        let cosine = dot(wall.normal, normal);
+        let clamped = if cosine < least { least } else { cosine };
+        wall.offset = height - dot(wall.normal, sub(p, wall.at)) / clamped;
+        let fade = if cosine <= T::ZERO {
+            T::ZERO
+        } else if cosine >= least {
+            T::ONE
+        } else {
+            let t = cosine / least;
+            t * t * (T::from_f64(3.0) - T::from_f64(2.0) * t)
+        };
+        wall.share = c.weight * fade;
+        weighted = weighted + wall.share * wall.offset;
+        shares = shares + wall.share;
+    }
+    // The offset `m + max(0, max_i u_i (d_i - m))`. `shares` is not 0: the weights times the cosines sum to the length
+    // of the weighted sum of the normals, which is not 0 (checked above), so some wall has a positive cosine.
+    let mean = weighted / shares;
+    let mut excess = T::ZERO;
+    for wall in walls.iter() {
+        let rise = wall.share * (wall.offset - mean);
+        if rise > excess {
+            excess = rise;
+        }
+    }
+    let offset = mean + excess;
+    let shift = offset - dot(normal, point);
+    Ok(([point[0] + shift * normal[0], point[1] + shift * normal[1], point[2] + shift * normal[2]], normal))
 }

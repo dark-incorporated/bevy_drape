@@ -164,11 +164,14 @@ ERROR bevy_drape::gltf: broken.glb: DARKINC_xpbd_cloth is ignored: cloth "garmen
   frame the stack poses the surface at the frame's end, finds the triangles whose distance to the particle's position at
   the frame's start is within `pickBand` of the nearest (exact: a bounding volume tree with branch and bound, among the
   first `surfaceTriangles` triangles, the layers beneath the cloth), weighs each by the smoothstep of how far inside the
-  band it is, and puts the plane at the weighted mean of their planes (each at its closest point, moved out by the
-  standoff along the barycentric blend of the area-weighted vertex normals). The start plane is the same triangles and
-  weights on the surface at the frame's start. The plane is continuous in the particle's position, so a cloth held
-  against two triangles that are nearly as far cannot cycle between them. So a sleeve that swings into a cape is found
-  wherever it started. A triangle with no area in a pose is refused
+  band it is, and makes the plane from their planes (each at its closest point, moved out by the standoff along the
+  barycentric blend of the area-weighted vertex normals): its normal is the weighted mean of their normals, and its point
+  the weighted mean of their points moved along that normal so that it stands the standoff off a groove's walls (spec
+  4.1: the offset `d = m + max(0, max_i w_i (d_i - m))` of where the line from the particle along the normal meets each
+  candidate's plane, `golem_mcp` issue 321; until 4.0 the mean point stood up to 2.8 standoffs off an armpit). The
+  start plane is the same triangles and weights on the surface at the frame's start. The plane is continuous in the
+  particle's position, so a cloth held against two triangles that are nearly as far cannot cycle between them. So a
+  sleeve that swings into a cape is found wherever it started. A triangle with no area in a pose is refused
   (`ClothError::Pick`), not skipped. The specification is the reference's README (`golem_mcp`, "The plane a skin row
   reads"). A row that reads a cloth below takes the plane over that cloth's triangle, as before.
 - **One stack, two precisions.** `kernel::Kernel<T, C>` is the stack's step: the skin pick, the reads of an inner

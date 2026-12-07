@@ -24,11 +24,12 @@ use std::collections::HashMap;
 /// The extension's name.
 pub const EXTENSION: &str = "DARKINC_xpbd_cloth";
 /// The only `specVersion` this reads.
-pub const SPEC_VERSION: &str = "4.0";
+pub const SPEC_VERSION: &str = "4.1";
 /// The versions an earlier golem wrote, refused as [`ExportRule::SpecVersionSuperseded`]: `dress_character` writes the
-/// file again in [`SPEC_VERSION`]. 3.0 had no garment bones, 2.0 gave each skin row one triangle fixed at the draft,
-/// 1.0 a blended normal per row.
-pub const SUPERSEDED_SPEC_VERSIONS: [&str; 3] = ["1.0", "2.0", "3.0"];
+/// file again in [`SPEC_VERSION`]. 4.0 put a skin row's plane at the mean of its candidates' planes, ignoring the
+/// groove they make (`Ladvien/golem_mcp` issue 321: in an armpit the plane stood up to 2.8 standoffs off the skin), 3.0
+/// had no garment bones, 2.0 gave each skin row one triangle fixed at the draft, 1.0 a blended normal per row.
+pub const SUPERSEDED_SPEC_VERSIONS: [&str; 4] = ["1.0", "2.0", "3.0", "4.0"];
 /// Substeps a second the file's step runs at: 8 substeps of 1/480 s a 60 Hz frame.
 pub const SUBSTEP_HZ: u64 = 480;
 /// Substeps in a frame the file names.

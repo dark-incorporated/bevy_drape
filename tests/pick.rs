@@ -1,4 +1,4 @@
-//! Replays the skin-pick goldens (`tests/golden/pick_*.json`, `cloth-pick-golden-2`, written by
+//! Replays the skin-pick goldens (`tests/golden/pick_*.json`, `cloth-pick-golden-3`, written by
 //! `golem_blender.dressing.xpbd.golden_pick` in `Ladvien/golem_mcp`): the reference's band of triangles nearest a point
 //! on a posed surface, their weights and the blended plane they give, against this crate's `surface` in 64-bit (bit for
 //! bit) and in 32-bit (the same candidates, the weights and the plane within a tolerance).
@@ -30,7 +30,7 @@ fn read(name: &str) -> Value {
     let text =
         std::fs::read_to_string(format!("{}/tests/golden/{name}.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let doc: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(doc["format"], "cloth-pick-golden-2");
+    assert_eq!(doc["format"], "cloth-pick-golden-3");
     assert_eq!(doc["case"], name);
     doc
 }
@@ -116,7 +116,7 @@ fn load(name: &str) -> Case {
     }
 }
 
-const CASES: [&str; 3] = ["pick_sleeve_sweep", "pick_near_ties", "pick_prefix"];
+const CASES: [&str; 4] = ["pick_sleeve_sweep", "pick_near_ties", "pick_prefix", "pick_groove"];
 
 #[test]
 fn f64_finds_every_candidate_and_gives_every_plane_bit_for_bit() {
@@ -145,9 +145,16 @@ fn f64_finds_every_candidate_and_gives_every_plane_bit_for_bit() {
                 widest = widest.max(candidates.len());
                 blended += usize::from(candidates.len() > 1);
                 for (end, vertices) in [(0, &c.posed[f]), (2, &c.posed[f + 1])] {
-                    let (point, normal) =
-                        blend_plane(&c.topology, vertices, &candidates, c.limit, c.standoff[r], c.area_min)
-                            .unwrap();
+                    let (point, normal) = blend_plane(
+                        &c.topology,
+                        vertices,
+                        &candidates,
+                        c.limit,
+                        c.standoff[r],
+                        c.x[f][r],
+                        c.area_min,
+                    )
+                    .unwrap();
                     for k in 0..3 {
                         assert_eq!(
                             point[k].to_bits(),
@@ -228,6 +235,7 @@ fn f32_finds_the_same_candidates_and_gives_the_plane_within_its_tolerance() {
                         &candidates,
                         c.limit,
                         c.standoff[r] as f32,
+                        cast(&c.x[f][r]),
                         c.area_min as f32,
                     )
                     .unwrap();
@@ -297,12 +305,78 @@ fn two_planes_in_the_band_that_face_opposite_ways_give_no_blended_normal_by_name
     let mut out = Vec::new();
     band(&topology, &bvh, &posed, [-0.5, 0.25, -0.5], 1.0, 2, None, &mut out);
     assert_eq!(out.len(), 2);
-    let error = blend_plane(&topology, &posed.vertices, &out, 2, 0.0, 1.0e-14).unwrap_err();
+    let error =
+        blend_plane(&topology, &posed.vertices, &out, 2, 0.0, [-0.5, 0.25, -0.5], 1.0e-14).unwrap_err();
     assert_eq!(
         error.to_string(),
         "skin surface triangle 0 has no blended normal: its candidates' normals oppose"
     );
     // The plate alone has a plane.
     band(&topology, &bvh, &posed, [-0.5, 0.25, -0.5], 1.0, 1, None, &mut out);
-    blend_plane(&topology, &posed.vertices, &out, 1, 0.0, 1.0e-14).unwrap();
+    blend_plane(&topology, &posed.vertices, &out, 1, 0.0, [-0.5, 0.25, -0.5], 1.0e-14).unwrap();
+}
+
+#[test]
+fn a_wall_that_faces_against_the_rows_normal_moves_nothing() {
+    // A floor (normal +z) and, 10.5 mm over it, a ceiling facing down: the far thigh across the gap between the legs.
+    // A particle 5 mm up is 0.5 mm nearer the floor, so the ceiling is in the 1 mm band at weight 1/2 and the row's
+    // normal is the floor's. Taken at 75 degrees, the ceiling's offset (14.7 mm) would raise the plane toward it;
+    // faded to nothing at 90 degrees and beyond, it leaves the floor's plane at the standoff.
+    let rest: Vec<[f64; 3]> = vec![
+        [-1.0, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+        [-1.0, -1.0, 0.0105],
+        [-1.0, 1.0, 0.0105],
+        [1.0, -1.0, 0.0105],
+    ];
+    let topology = Topology::new(vec![[0, 1, 2], [3, 4, 5]], 6);
+    let bvh = Bvh::build(&topology, &rest.iter().map(|p| p.map(|x| x as f32)).collect::<Vec<_>>());
+    let mut posed = Posed::<f64>::new(6, &bvh);
+    posed.vertices = rest;
+    posed.refit(&topology, &bvh).unwrap();
+    let (standoff, x) = (0.008, [-0.5, -0.5, 0.005]);
+    let mut out = Vec::new();
+    band(&topology, &bvh, &posed, x, 1.0e-3, 2, None, &mut out);
+    assert_eq!(out.len(), 2);
+    let (point, normal) = blend_plane(&topology, &posed.vertices, &out, 2, standoff, x, 1.0e-14).unwrap();
+    assert!(
+        (normal[2] - 1.0).abs() < 1.0e-15 && (point[2] - standoff).abs() < 1.0e-15,
+        "{point:?} {normal:?}"
+    );
+}
+
+/// The most the plane may move for a 0.01 degree turn of a wall in the angle sweep: the reference's
+/// `SWEEP_STEP_MAX_M` (measured 29 to 32 micrometres a step with the fade; a hard switch moves it millimetres).
+const SWEEP_STEP_MAX_M: f64 = 1.0e-4;
+
+#[test]
+fn the_plane_moves_smoothly_as_a_wall_turns_through_75_and_90_degrees_from_the_rows_normal() {
+    // The reference's sweep: a floor at weight 1 and a plate at weight 1/2 through a point 10.5 mm over it, turned
+    // about y from facing up to nearly down in steps of 0.01 degrees.
+    let base = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [-1.0, 1.0, 0.0]];
+    let topology = Topology::new(vec![[0, 1, 2], [3, 4, 5]], 6);
+    let candidates = [
+        Candidate { triangle: 0, v: 0.25, w: 0.25, weight: 1.0 },
+        Candidate { triangle: 1, v: 0.25, w: 0.25, weight: 0.5 },
+    ];
+    let mut last: Option<[f64; 3]> = None;
+    let mut worst = 0.0_f64;
+    for k in 0..14_900 {
+        let phi = (30.0 + 0.01 * f64::from(k)).to_radians();
+        let (c, s) = (phi.cos(), phi.sin());
+        let mut vertices: Vec<[f64; 3]> = base.to_vec();
+        vertices.extend(base.iter().map(|p| [c * p[0] + s * p[2], p[1], -s * p[0] + c * p[2] + 0.0105]));
+        let (point, _) =
+            blend_plane(&topology, &vertices, &candidates, 2, 0.008, [0.0, 0.0, 0.005], 1.0e-14).unwrap();
+        if let Some(before) = last {
+            let step = ((point[0] - before[0]).powi(2)
+                + (point[1] - before[1]).powi(2)
+                + (point[2] - before[2]).powi(2))
+            .sqrt();
+            worst = worst.max(step);
+        }
+        last = Some(point);
+    }
+    assert!(worst <= SWEEP_STEP_MAX_M, "{worst}");
 }

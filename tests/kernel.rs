@@ -202,7 +202,7 @@ fn a_cloth_on_the_skin_is_planed_at_both_ends_of_the_window<T: Real>() {
             let p = before[cape.arrays().backstop_particle[row] as usize];
             band(&topology, &bvh, &end_surface, p, pick_band, 2, None, &mut candidates).unwrap();
             let on = |s: &Posed<T>| {
-                blend_plane(&topology, &s.vertices, &candidates, 2, standoff[row], area).unwrap()
+                blend_plane(&topology, &s.vertices, &candidates, 2, standoff[row], p, area).unwrap()
             };
             (start.backstop_position[row], start.backstop_normal[row]) = on(&start_surface);
             (end.backstop_position[row], end.backstop_normal[row]) = on(&end_surface);
