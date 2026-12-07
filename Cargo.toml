@@ -40,6 +40,7 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "png",                      # which the glTF loader decodes
     "serialize",                # `WorldSerializationPlugin`, which spawns the hooked scene
     "reflect_auto_register",    # every component a glTF scene spawns is registered, as under `DefaultPlugins`
+    "gltf_animation",           # `AnimationPlugin` and the glTF clips: `examples/parity.rs` plays golem's clip
 ] }                             # the same features: the tests run the crate as a consumer gets it
 serde_json = "1"  # reads the golden files
 sha2 = "0.10"     # pins the golden files to the ones the Python reference wrote
@@ -69,6 +70,10 @@ required-features = ["render"]
 
 [[example]]
 name = "dump"
+required-features = ["bevy"]
+
+[[example]]
+name = "parity"
 required-features = ["bevy"]
 
 [[bench]]
