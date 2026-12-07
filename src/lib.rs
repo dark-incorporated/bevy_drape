@@ -1,7 +1,8 @@
 //! `bevy_drape`: XPBD cloth for the capes, skirts and dresses of a glTF character.
 //!
 //! `ClothPlugin` is the runtime (feature `bevy`, on by default): it reads the `DARKINC_xpbd_cloth` extension of a dressed GLB (see `export`),
-//! poses the cloth from the spawned skeleton, steps it and writes the garment's mesh; the README has the contract.
+//! poses the cloth from the spawned skeleton, steps it and drives the garment's bones from it, so that Bevy's skinning
+//! draws the garment where the cloth is; the README has the contract.
 //! [`GolemAttributes`] registers the vertex attributes golem writes beside glTF's own on Bevy's `GltfPlugin`.
 //!
 //! Under it, the step is plain functions with no `App` in sight: build a [`Rig`] from its arrays, compile it into a
@@ -57,10 +58,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bones;
 #[cfg(feature = "bevy")]
 pub mod export;
-#[cfg(feature = "bevy")]
-mod garment;
 #[cfg(feature = "bevy")]
 mod gltf;
 #[cfg(feature = "bevy")]
@@ -78,6 +78,7 @@ pub mod stack;
 mod step;
 pub mod surface;
 
+pub use bones::GarmentBones;
 #[cfg(feature = "bevy")]
 pub use gltf::{ClothFault, ClothFaults, ClothGltfHandler};
 #[cfg(feature = "bevy")]

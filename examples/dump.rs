@@ -1,7 +1,9 @@
-//! Steps a dressed GLB's cloth headless while one joint turns, and writes every frame's particle positions.
+//! Steps a dressed GLB's cloth headless while one joint turns, and writes every frame's particle positions and the
+//! matrices Bevy skins each garment with.
 //!
 //! It runs the plugin as the tests do (`MinimalPlugins`, no GPU), on a fixed 1/60 s frame, and writes JSON for
-//! `examples/reference_compare.py`, which runs golem's reference solver over the same motion and compares.
+//! `examples/reference_compare.py`, which runs golem's reference solver over the same motion and compares, and for
+//! `tests/bones_parity.py`, which drives the garment bones again from the file's `bones` block and compares.
 //!
 //! ```text
 //! cargo run --release --example dump -- glb=skirt_cape.glb out=bevy.json bone=mixamorig:Spine axis=y deg=50 frames=120
@@ -9,8 +11,10 @@
 //!
 //! Arguments (`key=value`): `glb`, `out`, `bone` (a node name), `axis` (`x`, `y`, `z`; default `y`), `deg` (the angle at
 //! the end; default 50), `frames` (animation frames; default 120), `settle` (frames at rest first; default 30).
-//! Each record has `substeps` (the cloth's total), `angle_deg` (the angle the last frame was stepped with) and `x`, one
-//! list of `[x, y, z]` per cloth.
+//! Each record has `substeps` (the cloth's total), `angle_deg` (the angle the last frame was stepped with), `x`, one
+//! list of `[x, y, z]` per cloth, and `joints`, one list per cloth of the matrices its garment's skin draws with after
+//! transform propagation (each joint's `GlobalTransform` times its inverse bind matrix: the shader's), one per slot of
+//! the skin, 16 numbers each, column-major.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -19,10 +23,11 @@ use bevy::ecs::name::Name;
 use bevy::gltf::{GltfAssetLabel, GltfPlugin};
 use bevy::image::{CompressedImageFormatSupport, CompressedImageFormats, ImagePlugin};
 use bevy::mesh::MeshPlugin;
+use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
 use bevy::prelude::*;
 use bevy::transform::TransformPlugin;
 use bevy::world_serialization::{WorldAssetRoot, WorldSerializationPlugin};
-use bevy_drape::{ClothPlugin, ClothRuntime, ClothTimestep, GolemAttributes};
+use bevy_drape::{ClothNode, ClothPlugin, ClothRuntime, ClothTimestep, GolemAttributes};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -89,12 +94,48 @@ fn main() {
         .expect("a node with that name");
     let rest = app.world().get::<Transform>(bone).unwrap().rotation;
 
+    // Each cloth's garment: the skinned mesh under its node.
+    let mut garments: Vec<(usize, Entity)> = Vec::new();
+    let nodes: Vec<(Entity, ClothNode)> =
+        app.world_mut().query::<(Entity, &ClothNode)>().iter(app.world()).map(|(e, n)| (e, *n)).collect();
+    for (node, ClothNode(cloth)) in nodes {
+        let mut stack = vec![node];
+        while let Some(e) = stack.pop() {
+            if app.world().get::<SkinnedMesh>(e).is_some() {
+                garments.push((cloth, e));
+                break;
+            }
+            stack.extend(app.world().get::<Children>(e).into_iter().flat_map(|c| c.iter()));
+        }
+    }
+    garments.sort_by_key(|(cloth, _)| *cloth);
+
     let mut records = Vec::new();
     let mut record = |app: &mut App, angle: f32| {
         let runtime = app.world_mut().query::<&ClothRuntime>().iter(app.world()).next().unwrap();
         assert!(runtime.failure().is_none(), "{:?}", runtime.failure());
         let x: Vec<_> = runtime.stack().layers().iter().map(|l| l.state.x.clone()).collect();
-        records.push(serde_json::json!({ "substeps": runtime.substeps(), "angle_deg": angle, "x": x }));
+        let joints: Vec<Vec<[f32; 16]>> = garments
+            .iter()
+            .map(|(_, entity)| {
+                let skin = app.world().get::<SkinnedMesh>(*entity).unwrap();
+                let ibm = app
+                    .world()
+                    .resource::<Assets<SkinnedMeshInverseBindposes>>()
+                    .get(&skin.inverse_bindposes)
+                    .unwrap();
+                skin.joints
+                    .iter()
+                    .zip(ibm.iter())
+                    .map(|(j, m)| {
+                        (app.world().get::<GlobalTransform>(*j).unwrap().to_matrix() * *m).to_cols_array()
+                    })
+                    .collect()
+            })
+            .collect();
+        records.push(
+            serde_json::json!({ "substeps": runtime.substeps(), "angle_deg": angle, "x": x, "joints": joints }),
+        );
     };
     for _ in 0..settle {
         app.update();

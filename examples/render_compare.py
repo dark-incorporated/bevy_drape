@@ -22,7 +22,7 @@ The limits, fixed before the first run (a run never moves them; a limit a run fa
   3. Where nothing is a garment, the two lit frames are the same picture: of the pixels that no garment covers in either
      mask (or touches, within 2 px), at most BODY_DIFF_FRACTION differ by more than BODY_DIFF_LEVELS.
   4. Where the plugin leaves the mesh to the skin, the two frames agree. The vertices bound to no particle and no proxy
-     triangle (the CPU skins them) draw a ring at the skirt's waist, and no triangle has three of them, so the region is
+     triangle (they keep the body's skin weights) draw a ring at the skirt's waist, and no triangle has three of them, so the region is
      a disc of UNMOVED_RADIUS_PX round the picture position of each, where the garment is drawn in both masks. There
      the mean absolute difference of the two untextured lit frames (8-bit, over RGB) is at most UNMOVED_MEAN levels, the 99th
      percentile at most UNMOVED_P99, and there are at least UNMOVED_MIN_PIXELS pixels to say so. (The first version of

@@ -59,7 +59,12 @@ fn the_fixtures_read_as_golem_wrote_them() {
     let cape = read_bytes(&std::fs::read(fixtures().join("cape.glb")).unwrap()).unwrap().unwrap();
     assert_eq!(cape.cloths.len(), 1);
     let c = &cape.cloths[0];
-    assert_eq!((c.name.as_str(), c.rig.rest.len(), c.triangles.len().min(1)), ("garment_0_cape", 204, 1));
+    assert_eq!((c.name.as_str(), c.rig.rest.len(), c.triangles.len().min(1)), ("garment_0_cape", 317, 1));
+    // The garment bones: one cloth skin, the body's 22 joints and then the cape's 79 bones, in the order of
+    // `bones.node`.
+    assert_eq!(c.bones.len(), 79);
+    assert_eq!(c.bones.slot, (22..22 + 79).collect::<Vec<u32>>());
+    assert!(c.bones.stencil_count.iter().all(|&k| (2..=24).contains(&k)));
     assert_eq!(c.rig.gravity_mps2, [0.0, -5.3954997, 0.0]);
     assert_eq!(c.rig.damping_per_s, 2.0);
     assert!(c.settled.is_some() && c.backstop.is_some());
@@ -84,6 +89,16 @@ fn every_file_level_rule_has_its_writers_name() {
         (
             ExportRule::UnknownSpecVersion,
             "unknown_spec_version",
+            tampered("cape.glb", |j| j["extensions"]["DARKINC_xpbd_cloth"]["specVersion"] = json!("5.0")),
+        ),
+        (
+            ExportRule::SpecVersionSuperseded,
+            "spec_version_superseded",
+            tampered("cape.glb", |j| j["extensions"]["DARKINC_xpbd_cloth"]["specVersion"] = json!("3.0")),
+        ),
+        (
+            ExportRule::SpecVersionSuperseded,
+            "spec_version_superseded",
             tampered("cape.glb", |j| j["extensions"]["DARKINC_xpbd_cloth"]["specVersion"] = json!("1.0")),
         ),
         (
@@ -420,7 +435,7 @@ fn the_size_limits_are_refused_by_name() {
             }),
         ),
         (
-            // Three cloths of 2048 particles, 138 of them free as the tethers need: 6144 in all.
+            // Three cloths of 2048 particles, as many of them free as the tethers need: 6144 in all.
             ExportRule::TooManyParticlesInCharacter,
             with(&|j, b| {
                 j["extensions"]["DARKINC_xpbd_cloth"]["cloths"][0]["particles"]
@@ -434,9 +449,16 @@ fn the_size_limits_are_refused_by_name() {
                     &[("particles.rest", 12), ("particles.pinJoints", 8), ("particles.pinWeights", 16)],
                     2048,
                 );
+                let tethers = j["accessors"][accessors(j, &["constraints.tether.particle"])[0]]["count"]
+                    .as_u64()
+                    .unwrap();
                 let a = accessors(j, &["particles.inverseMass"])[0];
                 grow(j, b, a, 2048, 4, |row| {
-                    if row < 138 { 1.0_f32.to_le_bytes().to_vec() } else { 0.0_f32.to_le_bytes().to_vec() }
+                    if (row as u64) < tethers {
+                        1.0_f32.to_le_bytes().to_vec()
+                    } else {
+                        0.0_f32.to_le_bytes().to_vec()
+                    }
                 });
                 let first = cloth(j).clone();
                 j["extensions"]["DARKINC_xpbd_cloth"]["cloths"] = Value::Array(vec![first; 3]);
@@ -447,6 +469,143 @@ fn the_size_limits_are_refused_by_name() {
         let (got, text) = refusal(&bytes);
         assert_eq!(got, rule, "case {case}: {text}");
     }
+}
+
+/// The `u32` at row `row` of the accessor of `path` in the cape fixture's cloth.
+fn cape_u32(path: &str, row: usize) -> u32 {
+    let (json, bin) = glb_parts(&std::fs::read(fixtures().join("cape.glb")).unwrap());
+    let mut node = &json["extensions"]["DARKINC_xpbd_cloth"]["cloths"][0];
+    for key in path.split('.') {
+        node = &node[key];
+    }
+    let at = offset_of(&json, node.as_u64().unwrap() as usize) + 4 * row;
+    u32::from_le_bytes(bin[at..at + 4].try_into().unwrap())
+}
+
+#[test]
+fn every_garment_bone_rule_has_its_writers_name() {
+    const STENCIL_MAX: usize = 24;
+    let own = cape_u32("bones.particle", 0);
+    // A bone whose stencil has padding rows to break.
+    let short = (0..79).find(|&g| (cape_u32("bones.stencilCount", g) as usize) < STENCIL_MAX).unwrap();
+    let padding = short * STENCIL_MAX + cape_u32("bones.stencilCount", short) as usize;
+    let (garment_node, keyed_node) = (cape_u32("bones.node", 0), cape_u32("bones.node", 3));
+    let cases: Vec<(ExportRule, &str, Vec<u8>)> = vec![
+        (
+            ExportRule::BoneStencilOverLimit,
+            "bone_stencil_over_limit",
+            broken("cape.glb", 0, "bones.stencilCount", |j, bin, a| put_u32(bin, offset_of(j, a), 25)),
+        ),
+        (
+            ExportRule::BoneStencilMalformed,
+            "bone_stencil_malformed",
+            broken("cape.glb", 0, "bones.stencilCount", |j, bin, a| put_u32(bin, offset_of(j, a), 1)),
+        ),
+        (
+            ExportRule::BoneStencilMalformed,
+            "bone_stencil_malformed",
+            broken("cape.glb", 0, "bones.stencil", |j, bin, a| put_u32(bin, offset_of(j, a), own)),
+        ),
+        (
+            ExportRule::BoneStencilMalformed,
+            "bone_stencil_malformed",
+            broken("cape.glb", 0, "bones.stencil", |j, bin, a| {
+                put_u32(bin, offset_of(j, a) + 4 * padding, 0)
+            }),
+        ),
+        (
+            ExportRule::BoneStencilMalformed,
+            "bone_stencil_malformed",
+            broken("cape.glb", 0, "bones.stencilRest", |j, bin, a| {
+                put_f32(bin, offset_of(j, a) + 12 * padding, 1e-3)
+            }),
+        ),
+        (
+            ExportRule::IndexOutsideItsArray,
+            "index_outside_its_array",
+            broken("cape.glb", 0, "bones.stencil", |j, bin, a| put_u32(bin, offset_of(j, a), 317)),
+        ),
+        (
+            ExportRule::IndexOutsideItsArray,
+            "index_outside_its_array",
+            broken("cape.glb", 0, "bones.particle", |j, bin, a| put_u32(bin, offset_of(j, a), 317)),
+        ),
+        (
+            ExportRule::RowsDisagree,
+            "rows_disagree",
+            broken("cape.glb", 0, "bones.stencil", |j, _, a| {
+                j["accessors"][a]["count"] = json!(78 * STENCIL_MAX)
+            }),
+        ),
+        (
+            ExportRule::BoneNodeNotInSkin,
+            "bone_node_not_in_skin",
+            broken("cape.glb", 0, "bones.node", |j, bin, a| {
+                let garment = cloth(j)["node"].as_u64().unwrap() as u32;
+                put_u32(bin, offset_of(j, a), garment)
+            }),
+        ),
+        (
+            ExportRule::BoneNodeRepeated,
+            "bone_node_repeated",
+            broken("cape.glb", 0, "bones.node", |j, bin, a| put_u32(bin, offset_of(j, a) + 4, garment_node)),
+        ),
+        (
+            ExportRule::SkinOverJointLimit,
+            "cloth_skin_over_joint_limit",
+            tampered("cape.glb", |j| {
+                let joints = j["skins"][1]["joints"].as_array_mut().unwrap();
+                let first = joints[0].clone();
+                joints.extend(std::iter::repeat_n(first, 256 - 101 + 1));
+            }),
+        ),
+        (
+            // A pinned particle carried by a garment bone: the spec puts the pins on the body's joints.
+            ExportRule::JointOutsideSkin,
+            "joint_outside_skin",
+            broken("cape.glb", 0, "particles.pinJoints", |j, bin, a| {
+                let at = offset_of(j, a);
+                bin[at..at + 2].copy_from_slice(&22_u16.to_le_bytes());
+            }),
+        ),
+        (
+            // A clip that keys a garment bone would fight the cloth.
+            ExportRule::GarmentBoneKeyed,
+            "garment_bone_keyed",
+            tampered("cape.glb", |j| {
+                let input = cloth(j)["particles"]["inverseMass"].clone();
+                let output = cloth(j)["particles"]["pinWeights"].clone();
+                j["animations"] = json!([{
+                    "name": "wave",
+                    "channels": [{ "sampler": 0, "target": { "node": keyed_node, "path": "rotation" } }],
+                    "samplers": [{ "input": input, "output": output }],
+                }]);
+            }),
+        ),
+    ];
+    for (case, (rule, name, bytes)) in cases.into_iter().enumerate() {
+        let (got, text) = refusal(&bytes);
+        assert_eq!(got, rule, "case {case}: {text}");
+        assert_eq!(got.name(), name);
+        if rule == ExportRule::GarmentBoneKeyed {
+            assert!(text.contains("\"wave\"") && text.contains("gb_garment_0_cape_p"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_clip_that_keys_only_the_body_is_read() {
+    let bytes = tampered("cape.glb", |j| {
+        let input = cloth(j)["particles"]["inverseMass"].clone();
+        let output = cloth(j)["particles"]["pinWeights"].clone();
+        let spine = j["skins"][1]["joints"][20].clone();
+        j["animations"] = json!([{
+            "name": "nod",
+            "channels": [{ "sampler": 0, "target": { "node": spine, "path": "rotation" } }],
+            "samplers": [{ "input": input, "output": output }],
+        }]);
+    });
+    assert!(read_bytes(&bytes).unwrap().is_some());
 }
 
 #[test]
@@ -514,6 +673,12 @@ fn every_rule_name_is_the_writers() {
         "negative_standoff",
         "surface_constant_invalid",
         "surface_triangles_invalid",
+        "spec_version_superseded",
+        "bone_stencil_over_limit",
+        "bone_stencil_malformed",
+        "bone_node_not_in_skin",
+        "bone_node_repeated",
+        "cloth_skin_over_joint_limit",
     ];
     use ExportRule::*;
     let ours = [
@@ -550,6 +715,12 @@ fn every_rule_name_is_the_writers() {
         NegativeStandoff,
         SurfaceConstantInvalid,
         SurfaceTrianglesInvalid,
+        SpecVersionSuperseded,
+        BoneStencilOverLimit,
+        BoneStencilMalformed,
+        BoneNodeNotInSkin,
+        BoneNodeRepeated,
+        SkinOverJointLimit,
     ];
     assert_eq!(ours.map(ExportRule::name), writers);
 }
