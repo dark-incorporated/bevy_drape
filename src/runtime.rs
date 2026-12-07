@@ -3,12 +3,13 @@
 //! Each frame, after animation and before transform propagation, three systems run in order:
 //!
 //! 1. [`ClothSystems::Build`] builds a [`ClothRuntime`] for each new scene with a [`ClothCharacter`]: it takes the
-//!    skin and the render mesh of every garment, gives the instance its own copy of the mesh, and takes the
-//!    [`SkinnedMesh`] off it (the cloth, and the CPU for what the cloth does not place, skin it from here on);
-//! 2. [`ClothSystems::Step`] reads the world matrices of the skeleton and of the garments from the *local*
-//!    [`Transform`]s of their ancestors (the [`GlobalTransform`](bevy::transform::components::GlobalTransform) is
-//!    still last frame's), makes the skinning matrices, and steps the stack by a whole number of 1/480 s substeps;
-//! 3. [`ClothSystems::Write`] writes the garments' positions, normals and tangents into their meshes.
+//!    skin of every garment (its joint entities and inverse bind matrices) and finds the entity of every garment bone;
+//! 2. [`ClothSystems::Step`] reads the world matrices of the skeleton from the *local* [`Transform`]s of its ancestors
+//!    (the [`GlobalTransform`](bevy::transform::components::GlobalTransform) is still last frame's), makes the skinning
+//!    matrices, and steps the stack by a whole number of 1/480 s substeps;
+//! 3. [`ClothSystems::Drive`] sets every garment bone's local [`Transform`] from its particle and its stencil
+//!    ([`GarmentBones::skinning`](crate::GarmentBones::skinning)), so that Bevy's skinning draws the garment where the
+//!    cloth is. The meshes are never written: they stay the file's, skinned on the GPU.
 //!
 //! The cloth is simulated in world space, in the file's length unit, with the file's gravity as a world vector: a
 //! character that is moved through the world drags its cloth behind it. A character whose skinning matrices carry a
@@ -17,24 +18,21 @@
 
 use crate::SUBSTEP_S;
 use crate::export::SCALE_TOL;
-use crate::garment::Garment;
 use crate::gltf::{ClothFaults, ClothGltfHandler};
 use crate::skin::Skinning;
 use crate::stack::ClothStack;
 use bevy::app::{AnimationSystems, App, Plugin, PostUpdate};
-use bevy::asset::{Assets, Handle};
-use bevy::camera::visibility::{DynamicSkinnedMeshBounds, NoFrustumCulling};
+use bevy::asset::Assets;
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::{ChildOf, Children};
-use bevy::ecs::prelude::{Commands, IntoScheduleConfigs, Query, Res, ResMut, SystemSet, With, Without};
+use bevy::ecs::prelude::{Commands, IntoScheduleConfigs, Query, Res, SystemSet, With, Without};
 use bevy::ecs::reflect::ReflectComponent;
 use bevy::ecs::resource::Resource;
 use bevy::gltf::extensions::GltfExtensionHandlers;
 use bevy::log::{error, warn_once};
-use bevy::math::Mat4;
+use bevy::math::{DMat4, DVec4, Mat4};
 use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
-use bevy::mesh::{Mesh, Mesh3d};
 use bevy::reflect::Reflect;
 use bevy::time::Time;
 use bevy::transform::TransformSystems;
@@ -70,17 +68,34 @@ pub struct ClothNode(pub usize);
 #[reflect(opaque, Component, Clone, Debug)]
 pub struct ClothCharacter(pub Arc<ClothStack>);
 
+/// One garment bone of an instance: where it is in the file and in the world, and its bind.
+#[derive(Debug, Clone, Copy)]
+struct DrivenBone {
+    /// The cloth, in the file's list.
+    cloth: usize,
+    /// The bone, in the cloth's `bones`.
+    bone: usize,
+    /// Its entity: the joint of the garment's skin at the bone's slot.
+    entity: Entity,
+    /// Its index in the [`Chain`].
+    chain: usize,
+    /// Its bind position: the translation of the inverse of its inverse bind matrix.
+    bind: [f64; 3],
+    /// The inverse of its inverse bind matrix: its world matrix at the bind.
+    bind_world: DMat4,
+}
+
 /// On a scene root with a [`ClothCharacter`]: the instance's simulation, built the first frame its nodes are in the
 /// world.
 #[derive(Component)]
 pub struct ClothRuntime {
     stack: ClothStack,
     joints: Vec<usize>,
-    garments: Vec<Garment>,
     inverse_binds: Vec<Vec<Mat4>>,
     chain: Chain,
     skin: Vec<Vec<Skinning>>,
-    local_from_world: Vec<Mat4>,
+    /// Every garment bone of the instance, parents before children.
+    bones: Vec<DrivenBone>,
     accumulator_s: f64,
     substeps: u64,
     suspended: Option<String>,
@@ -93,9 +108,10 @@ impl ClothRuntime {
         &self.stack
     }
 
-    /// The mesh handle each garment is written into: this instance's own copy, one per cloth.
-    pub fn meshes(&self) -> impl Iterator<Item = &Handle<Mesh>> {
-        self.garments.iter().map(|g| &g.handle)
+    /// The garment bones the instance drives: each one's cloth (its place in the file's list), its index in that
+    /// cloth's [`bones`](crate::export::FileCloth::bones), and its entity.
+    pub fn bones(&self) -> impl Iterator<Item = (usize, usize, Entity)> + '_ {
+        self.bones.iter().map(|b| (b.cloth, b.bone, b.entity))
     }
 
     /// How many substeps the instance has run.
@@ -137,8 +153,8 @@ pub enum ClothSystems {
     Build,
     /// Steps the cloths.
     Step,
-    /// Writes the garments' meshes.
-    Write,
+    /// Sets the garment bones' `Transform`s from the cloth.
+    Drive,
 }
 
 /// Cloth for glTF scenes: registers the glTF hook and the systems. A `Fixed` timestep that is not a positive,
@@ -191,7 +207,7 @@ impl Plugin for ClothPlugin {
             .insert_resource(ClothSettings { timestep: self.timestep })
             .configure_sets(
                 PostUpdate,
-                (ClothSystems::Build, ClothSystems::Step, ClothSystems::Write)
+                (ClothSystems::Build, ClothSystems::Step, ClothSystems::Drive)
                     .chain()
                     .after(AnimationSystems)
                     .before(TransformSystems::Propagate),
@@ -201,14 +217,14 @@ impl Plugin for ClothPlugin {
                 (
                     build_runtimes.in_set(ClothSystems::Build),
                     step_runtimes.in_set(ClothSystems::Step),
-                    write_meshes.in_set(ClothSystems::Write),
+                    drive_bones.in_set(ClothSystems::Drive),
                 ),
             );
     }
 }
 
-/// The entities whose local transforms make the skeleton's and the garments' world matrices: every ancestor of a
-/// target, parents before children.
+/// The entities whose local transforms make the skeleton's world matrices: every ancestor of a joint of a garment's
+/// skin, parents before children.
 #[derive(Debug, Default)]
 struct Chain {
     entities: Vec<Entity>,
@@ -216,12 +232,10 @@ struct Chain {
     world: Vec<Mat4>,
     /// Per cloth, the chain index of each joint of its skin.
     joints: Vec<Vec<usize>>,
-    /// Per cloth, the chain index of its mesh entity.
-    garment: Vec<usize>,
 }
 
 impl Chain {
-    fn build(targets: &[(Vec<Entity>, Entity)], parents: &Query<&ChildOf>) -> Self {
+    fn build(skins: &[Vec<Entity>], parents: &Query<&ChildOf>) -> Self {
         let mut chain = Self::default();
         let mut index: HashMap<Entity, usize> = HashMap::new();
         let mut at = |entity: Entity, chain: &mut Self| -> usize {
@@ -243,11 +257,9 @@ impl Chain {
             }
             above.unwrap_or(0)
         };
-        for (joints, garment) in targets {
+        for joints in skins {
             let slots = joints.iter().map(|&j| at(j, &mut chain)).collect();
             chain.joints.push(slots);
-            let g = at(*garment, &mut chain);
-            chain.garment.push(g);
         }
         chain.world = vec![Mat4::IDENTITY; chain.entities.len()];
         chain
@@ -275,8 +287,8 @@ fn rows(m: Mat4) -> Skinning {
 }
 
 impl ClothRuntime {
-    /// The skinning matrices and garment inverses of the current local transforms; `Err` says why they cannot be
-    /// used (no transform, a scale, a NaN).
+    /// The skinning matrices of the current local transforms; `Err` says why they cannot be used (no transform, a
+    /// scale, a NaN).
     fn refresh(&mut self, transforms: &Query<&Transform>) -> Result<(), String> {
         self.chain.refresh(transforms).map_err(|e| format!("{e} has no Transform"))?;
         for (i, slots) in self.chain.joints.iter().enumerate() {
@@ -299,21 +311,37 @@ impl ClothRuntime {
                 }
                 self.skin[i][k] = rows(m);
             }
-            let world = self.chain.world[self.chain.garment[i]];
-            if !world.is_finite() || world.determinant() == 0.0 {
-                return Err(format!("the garment of cloth {i} has a world matrix that cannot be inverted"));
-            }
-            self.local_from_world[i] = world.inverse();
         }
         Ok(())
     }
 
-    fn write(&mut self, meshes: &mut Assets<Mesh>) -> Result<(), String> {
-        for (i, garment) in self.garments.iter_mut().enumerate() {
-            let Some(mut mesh) = meshes.get_mut(&garment.handle) else {
-                return Err(format!("the mesh of cloth {i} is gone from Assets<Mesh>"));
-            };
-            garment.write(&mut mesh, &self.stack.layers()[i], &self.skin[i], self.local_from_world[i])?;
+    /// Sets every garment bone's local transform from the cloth: its skinning matrix `[R | p - R b]`
+    /// ([`GarmentBones::skinning`](crate::GarmentBones::skinning)) times its bind world matrix is its world matrix,
+    /// and its parent's world matrix (this frame's, from [`Chain::refresh`], or the bone just set above it) takes that
+    /// into the parent's space. The products are in `f64`; a `Transform` is `f32`.
+    fn drive(&mut self, transforms: &mut Query<&mut Transform>) -> Result<(), String> {
+        let layers = self.stack.layers();
+        for bone in &self.bones {
+            let layer = &layers[bone.cloth];
+            let s = layer.cloth.bones.skinning(bone.bone, &layer.state.x, bone.bind);
+            let column =
+                |c: usize, w: f64| DVec4::new(f64::from(s[0][c]), f64::from(s[1][c]), f64::from(s[2][c]), w);
+            let skinning = DMat4::from_cols(column(0, 0.0), column(1, 0.0), column(2, 0.0), column(3, 1.0));
+            let world = skinning * bone.bind_world;
+            let parent =
+                self.chain.parent[bone.chain].map_or(DMat4::IDENTITY, |p| self.chain.world[p].as_dmat4());
+            let local = parent.inverse() * world;
+            if !local.is_finite() {
+                return Err(format!(
+                    "garment bone {} of cloth {:?} has a local matrix that is not finite (its parent cannot be inverted)",
+                    bone.bone, layer.cloth.name
+                ));
+            }
+            self.chain.world[bone.chain] = world.as_mat4();
+            let mut transform = transforms.get_mut(bone.entity).map_err(|_| {
+                format!("garment bone {} of cloth {:?} has no Transform", bone.bone, layer.cloth.name)
+            })?;
+            *transform = Transform::from_matrix(local.as_mat4());
         }
         Ok(())
     }
@@ -329,31 +357,15 @@ fn build_runtimes(
     children: Query<&Children>,
     parents: Query<&ChildOf>,
     markers: Query<&ClothNode>,
-    skinned: Query<(Entity, &Mesh3d, &SkinnedMesh)>,
+    skinned: Query<&SkinnedMesh>,
     transforms: Query<&Transform>,
     bindposes: Res<Assets<SkinnedMeshInverseBindposes>>,
-    mut meshes: ResMut<Assets<Mesh>>,
 ) {
     for (root, character) in &roots {
-        let built = build_one(
-            root,
-            character,
-            &children,
-            &parents,
-            &markers,
-            &skinned,
-            &transforms,
-            &bindposes,
-            &mut meshes,
-        );
+        let built =
+            build_one(root, character, &children, &parents, &markers, &skinned, &transforms, &bindposes);
         match built {
-            Ok((runtime, stripped)) => {
-                for (entity, handle) in stripped {
-                    commands
-                        .entity(entity)
-                        .remove::<(SkinnedMesh, DynamicSkinnedMeshBounds)>()
-                        .insert((NoFrustumCulling, Mesh3d(handle)));
-                }
+            Ok(runtime) => {
                 commands.entity(root).insert(runtime);
             }
             Err(refusal) => {
@@ -364,18 +376,17 @@ fn build_runtimes(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 fn build_one(
     root: Entity,
     character: &ClothCharacter,
     children: &Query<&Children>,
     parents: &Query<&ChildOf>,
     markers: &Query<&ClothNode>,
-    skinned: &Query<(Entity, &Mesh3d, &SkinnedMesh)>,
+    skinned: &Query<&SkinnedMesh>,
     transforms: &Query<&Transform>,
     bindposes: &Assets<SkinnedMeshInverseBindposes>,
-    meshes: &mut Assets<Mesh>,
-) -> Result<(ClothRuntime, Vec<(Entity, Handle<Mesh>)>), String> {
+) -> Result<ClothRuntime, String> {
     let stack = (*character.0).clone();
     let count = stack.layers().len();
     let mut nodes: Vec<Option<Entity>> = vec![None; count];
@@ -384,20 +395,17 @@ fn build_one(
             nodes[*cloth] = Some(entity);
         }
     }
-    let mut targets = Vec::with_capacity(count);
+    let mut skins = Vec::with_capacity(count);
     let mut inverse_binds = Vec::with_capacity(count);
-    let mut garments = Vec::with_capacity(count);
-    let mut stripped = Vec::with_capacity(count);
     let mut joints = Vec::with_capacity(count);
     for (i, layer) in stack.layers().iter().enumerate() {
         let name = &layer.cloth.name;
         let node =
             nodes[i].ok_or_else(|| format!("cloth {name:?}: its node has no entity under the scene root"))?;
-        let (mesh_entity, mesh3d, skin) =
-            children
-                .iter_descendants(node)
-                .find_map(|e| skinned.get(e).ok())
-                .ok_or_else(|| format!("cloth {name:?}: no skinned mesh under its node"))?;
+        let skin = children
+            .iter_descendants(node)
+            .find_map(|e| skinned.get(e).ok())
+            .ok_or_else(|| format!("cloth {name:?}: no skinned mesh under its node"))?;
         let ibm = bindposes
             .get(&skin.inverse_bindposes)
             .ok_or_else(|| format!("cloth {name:?}: its inverse bind matrices are not loaded"))?;
@@ -408,34 +416,49 @@ fn build_one(
                 skin.joints.len()
             ));
         }
-        let Some(source) = meshes.get(&mesh3d.0) else {
-            return Err(format!(
-                "cloth {name:?}: the garment's mesh is not in Assets<Mesh> (load it with RenderAssetUsages::MAIN_WORLD)"
-            ));
-        };
-        let mut copy = source.clone();
-        Garment::strip_skin(&mut copy);
-        let handle = meshes.add(copy);
-        let source =
-            meshes.get(&mesh3d.0).ok_or_else(|| format!("cloth {name:?}: the garment's mesh vanished"))?;
-        let garment = Garment::from_mesh(source, handle.clone(), layer.cloth.binding.particle.len())
-            .map_err(|e| format!("cloth {name:?}: {e}"))?;
-        garments.push(garment);
-        stripped.push((mesh_entity, handle));
         joints.push(skin.joints.len());
         inverse_binds.push(ibm.to_vec());
-        targets.push((skin.joints.clone(), mesh_entity));
+        skins.push(skin.joints.clone());
     }
-    let chain = Chain::build(&targets, parents);
+    let chain = Chain::build(&skins, parents);
+    let mut bones = Vec::new();
+    for (i, layer) in stack.layers().iter().enumerate() {
+        let name = &layer.cloth.name;
+        for (g, &slot) in layer.cloth.bones.slot.iter().enumerate() {
+            let slot = slot as usize;
+            let (Some(&entity), Some(ibm)) = (skins[i].get(slot), inverse_binds[i].get(slot)) else {
+                return Err(format!(
+                    "cloth {name:?}: garment bone {g} is slot {slot} of a skin of {} joints",
+                    skins[i].len()
+                ));
+            };
+            let ibm = ibm.as_dmat4();
+            if !ibm.is_finite() || ibm.determinant() == 0.0 {
+                return Err(format!(
+                    "cloth {name:?}: the inverse bind matrix of garment bone {g} cannot be inverted"
+                ));
+            }
+            let bind_world = ibm.inverse();
+            let bind = bind_world.w_axis.truncate().to_array();
+            bones.push(DrivenBone {
+                cloth: i,
+                bone: g,
+                entity,
+                chain: chain.joints[i][slot],
+                bind,
+                bind_world,
+            });
+        }
+    }
+    bones.sort_by_key(|b| b.chain);
     let skin = joints.iter().map(|&j| vec![[[0.0; 4]; 3]; j]).collect();
     let mut runtime = ClothRuntime {
         stack,
         joints,
-        garments,
         inverse_binds,
         chain,
         skin,
-        local_from_world: vec![Mat4::IDENTITY; count],
+        bones,
         accumulator_s: 0.0,
         substeps: 0,
         suspended: None,
@@ -444,8 +467,7 @@ fn build_one(
     runtime.refresh(transforms)?;
     let mats: Vec<&[Skinning]> = runtime.skin.iter().map(Vec::as_slice).collect();
     runtime.stack.place(&mats, &runtime.joints).map_err(|e| e.to_string())?;
-    runtime.write(meshes)?;
-    Ok((runtime, stripped))
+    Ok(runtime)
 }
 
 fn step_runtimes(
@@ -485,15 +507,15 @@ fn step_runtimes(
     }
 }
 
-fn write_meshes(
+fn drive_bones(
     mut runtimes: Query<(Entity, &mut ClothRuntime), With<ClothCharacter>>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    mut transforms: Query<&mut Transform>,
 ) {
     for (root, mut runtime) in &mut runtimes {
         if runtime.failed.is_some() || runtime.suspended.is_some() {
             continue;
         }
-        if let Err(e) = runtime.write(&mut meshes) {
+        if let Err(e) = runtime.drive(&mut transforms) {
             error!("cloth on {root} stops: {e}");
             runtime.failed = Some(e);
         }

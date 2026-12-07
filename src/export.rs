@@ -15,14 +15,20 @@
 //! units and frame the game's world uses when the glTF scene is spawned unscaled; [`FileCloth`] documents each
 //! array.
 
+use crate::bones::{GarmentBones, NO_PARTICLE, STENCIL_MAX, STENCIL_MIN};
 use crate::rig::RigArrays;
 use bevy::gltf::gltf::{self, accessor::DataType, accessor::Dimensions, buffer::Source};
 use core::fmt;
+use std::collections::HashMap;
 
 /// The extension's name.
 pub const EXTENSION: &str = "DARKINC_xpbd_cloth";
 /// The only `specVersion` this reads.
-pub const SPEC_VERSION: &str = "3.0";
+pub const SPEC_VERSION: &str = "4.0";
+/// The versions an earlier golem wrote, refused as [`ExportRule::SpecVersionSuperseded`]: `dress_character` writes the
+/// file again in [`SPEC_VERSION`]. 3.0 had no garment bones, 2.0 gave each skin row one triangle fixed at the draft,
+/// 1.0 a blended normal per row.
+pub const SUPERSEDED_SPEC_VERSIONS: [&str; 3] = ["1.0", "2.0", "3.0"];
 /// Substeps a second the file's step runs at: 8 substeps of 1/480 s a 60 Hz frame.
 pub const SUBSTEP_HZ: u64 = 480;
 /// Substeps in a frame the file names.
@@ -50,6 +56,10 @@ pub const MAX_SURFACE_VERTICES: usize = 131_072;
 pub const MAX_SURFACE_TRIANGLES: usize = 262_144;
 /// Most distinct cloths one cloth's backstop reads.
 pub const MAX_LAYERS_BELOW_CLOTH: usize = 4;
+/// Most joints in a skin a cloth is on: Bevy 0.20's `MAX_JOINTS` (`bevy_pbr` 0.20.1 `src/render/skin.rs` line 28, which
+/// `bevy_gltf`'s loader repeats), the joints one skinned mesh is drawn with. Bevy's loader only warns past it; golem
+/// refuses such a file when it writes it (`garment_bones.MAX_JOINTS_PER_SKIN`), and so does this reader.
+pub const MAX_JOINTS_PER_SKIN: usize = 256;
 /// A skinning matrix (a joint's world matrix times its inverse bind matrix) has unit scale within this: each of
 /// its columns is 1 long to this. The writer holds the three singular values to it; the columns are the cheap
 /// check a frame can afford.
@@ -94,6 +104,8 @@ pub enum ExportRule {
     AccessorIsSparseOrStrided,
     /// A `specVersion` this does not read.
     UnknownSpecVersion,
+    /// A `specVersion` an earlier golem wrote ([`SUPERSEDED_SPEC_VERSIONS`]): re-dress the character to upgrade.
+    SpecVersionSuperseded,
     /// A `solver` step that is not the reference's.
     SolverIsNotTheReferenceStep,
     /// Arrays of one group with different row counts.
@@ -124,6 +136,19 @@ pub enum ExportRule {
     SurfaceConstantInvalid,
     /// A cloth that reads no triangle of the skin surface, or more than it has.
     SurfaceTrianglesInvalid,
+    /// A bone's stencil holds more than [`STENCIL_MAX`] particles.
+    BoneStencilOverLimit,
+    /// A bone's stencil holds fewer than [`STENCIL_MIN`] particles, names its own bone's particle, or has rows past its
+    /// count that are not `0xFFFFFFFF` and `(0, 0, 0)`.
+    BoneStencilMalformed,
+    /// A bone's node is not a joint of its cloth's skin.
+    BoneNodeNotInSkin,
+    /// A node that is two bones, in one cloth or in two.
+    BoneNodeRepeated,
+    /// A cloth's skin with more than [`MAX_JOINTS_PER_SKIN`] joints (golem's `garment_bones.RULE_SKIN_OVER_LIMIT`).
+    SkinOverJointLimit,
+    /// An animation of the file keys a garment bone, which the cloth drives. (This reader's own rule.)
+    GarmentBoneKeyed,
     /// The extension's JSON is not the shape the spec gives it. (This reader's own rule.)
     Malformed,
     /// A cloth's node is not a single-primitive mesh skinned by the cloth's skin, or the binding does not have a
@@ -169,6 +194,13 @@ impl ExportRule {
             Self::NegativeStandoff => "negative_standoff",
             Self::SurfaceConstantInvalid => "surface_constant_invalid",
             Self::SurfaceTrianglesInvalid => "surface_triangles_invalid",
+            Self::SpecVersionSuperseded => "spec_version_superseded",
+            Self::BoneStencilOverLimit => "bone_stencil_over_limit",
+            Self::BoneStencilMalformed => "bone_stencil_malformed",
+            Self::BoneNodeNotInSkin => "bone_node_not_in_skin",
+            Self::BoneNodeRepeated => "bone_node_repeated",
+            Self::SkinOverJointLimit => "cloth_skin_over_joint_limit",
+            Self::GarmentBoneKeyed => "garment_bone_keyed",
             Self::Malformed => "malformed_extension",
             Self::GarmentMismatch => "garment_does_not_match_cloth",
         }
@@ -322,8 +354,11 @@ pub struct FileCloth {
     pub capsules: Vec<CapsuleSkin>,
     /// The spheres, their joints and centres.
     pub spheres: Vec<SphereSkin>,
-    /// The binding of the garment mesh's vertices.
+    /// The binding of the garment mesh's vertices: where the reference solver puts each one (a game draws the mesh
+    /// through its skin, which the garment bones carry).
     pub binding: Binding,
+    /// The garment bones the cloth drives. The reader fills in each bone's skin slot.
+    pub bones: GarmentBones,
 }
 
 /// The extension, read: the shared solver and the cloths in stepping order.
@@ -607,6 +642,186 @@ fn colour_ends(name: &str, field: &str, ends: &[u32], rows: usize) -> Result<(),
     }
 }
 
+/// A cloth's bones block, as golem's `_check_bones` checks it: a bone's particle is the cloth's, its stencil holds
+/// [`STENCIL_MIN`] to [`STENCIL_MAX`] particles of the cloth in its first `stencilCount` rows, its own particle not among
+/// them, and `0xFFFFFFFF` with a zero rest offset in the rows past them.
+fn check_stencils(name: &str, bones: &GarmentBones, particles: usize) -> Result<(), ExportError> {
+    let count = bones.len();
+    if bones.stencil.len() != STENCIL_MAX * count {
+        return Err(refuse(
+            name,
+            ExportRule::RowsDisagree,
+            format!(
+                "bones.stencil has {} rows for {count} bones, and a bone has {STENCIL_MAX}",
+                bones.stencil.len()
+            ),
+        ));
+    }
+    index_in(name, "bones.particle", bones.particle.iter().copied(), particles, false)?;
+    if let Some(g) = (0..count).find(|&g| bones.stencil_count[g] as usize > STENCIL_MAX) {
+        return Err(refuse(
+            name,
+            ExportRule::BoneStencilOverLimit,
+            format!(
+                "bone {g} (node {}) has {} particles in its stencil, at most {STENCIL_MAX}",
+                bones.node[g], bones.stencil_count[g]
+            ),
+        ));
+    }
+    let used = |g: usize| g * STENCIL_MAX..g * STENCIL_MAX + bones.stencil_count[g] as usize;
+    index_in(
+        name,
+        "bones.stencil",
+        (0..count).flat_map(|g| bones.stencil[used(g)].iter().copied()),
+        particles,
+        false,
+    )?;
+    for g in 0..count {
+        let rows = used(g);
+        let padding = rows.end..(g + 1) * STENCIL_MAX;
+        let why = if rows.len() < STENCIL_MIN {
+            Some(format!("holds fewer than {STENCIL_MIN} particles, which its rotation needs"))
+        } else if bones.stencil[rows].contains(&bones.particle[g]) {
+            Some("names the bone's own particle".to_owned())
+        } else if padding
+            .clone()
+            .any(|k| bones.stencil[k] != NO_PARTICLE || bones.stencil_rest[k] != [0.0; 3])
+        {
+            Some("is not 0xFFFFFFFF and (0, 0, 0) past its count".to_owned())
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Err(refuse(
+                name,
+                ExportRule::BoneStencilMalformed,
+                format!("the stencil of bone {g} (node {}) {why}", bones.node[g]),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The garment bones of every cloth against the glTF, as golem's `check_bone_nodes` checks them and a little more:
+/// each bone's node is a joint of its cloth's skin (its slot is written into [`GarmentBones::slot`]), no node is two
+/// bones, no cloth's skin is over [`MAX_JOINTS_PER_SKIN`] joints, no pin, collider or vertex of the skin surface is
+/// carried by a garment bone (the spec puts them on the body's joints; a cloth carried by the bones it drives would
+/// follow itself a frame late), and no animation of the file keys a garment bone, which the cloth drives.
+fn check_bone_nodes(
+    gltf: &gltf::Gltf,
+    cloths: &mut [FileCloth],
+    surface: Option<&SkinSurface>,
+) -> Result<(), ExportError> {
+    // The cloth each bone node belongs to, and, per skin, which of its slots are garment bones (the node, or none).
+    let mut owner: HashMap<u32, usize> = HashMap::new();
+    let mut bone_slots: HashMap<usize, Vec<Option<u32>>> = HashMap::new();
+    for (index, cloth) in cloths.iter_mut().enumerate() {
+        let Some(skin) = gltf.document.skins().nth(cloth.skin) else {
+            return Err(refuse(
+                &cloth.name,
+                ExportRule::ClothNamesNoSkin,
+                format!("skin {} is not one of the file's skins", cloth.skin),
+            ));
+        };
+        let joints: Vec<u32> = skin.joints().map(|j| j.index() as u32).collect();
+        if joints.len() > MAX_JOINTS_PER_SKIN {
+            return Err(refuse(
+                &cloth.name,
+                ExportRule::SkinOverJointLimit,
+                format!(
+                    "skin {} has {} joints, {} of them this cloth's garment bones, and Bevy draws a skinned mesh with at most {MAX_JOINTS_PER_SKIN}",
+                    cloth.skin,
+                    joints.len(),
+                    cloth.bones.len()
+                ),
+            ));
+        }
+        let flags = bone_slots.entry(cloth.skin).or_insert_with(|| vec![None; joints.len()]);
+        let mut slots = Vec::with_capacity(cloth.bones.len());
+        for &node in &cloth.bones.node {
+            let Some(slot) = joints.iter().position(|&j| j == node) else {
+                return Err(refuse(
+                    &cloth.name,
+                    ExportRule::BoneNodeNotInSkin,
+                    format!(
+                        "bones.node names node {node}, which is not a joint of the cloth's skin {}",
+                        cloth.skin
+                    ),
+                ));
+            };
+            if let Some(&first) = owner.get(&node) {
+                return Err(refuse(
+                    &cloth.name,
+                    ExportRule::BoneNodeRepeated,
+                    format!("node {node} is a bone of cloth {} already", first),
+                ));
+            }
+            owner.insert(node, index);
+            flags[slot] = Some(node);
+            slots.push(slot as u32);
+        }
+        cloth.bones.slot = slots;
+    }
+    let on_bone = |name: &str, field: &str, skin: usize, joint: u16| -> Result<(), ExportError> {
+        match bone_slots.get(&skin).and_then(|flags| flags.get(joint as usize)).copied().flatten() {
+            Some(node) => Err(refuse(
+                name,
+                ExportRule::JointOutsideSkin,
+                format!(
+                    "{field} names joint {joint} of skin {skin}, which is garment bone node {node}: the cloth is carried \
+                     by the body's joints, never by the bones it drives"
+                ),
+            )),
+            None => Ok(()),
+        }
+    };
+    for cloth in cloths.iter() {
+        for (joints, weights) in cloth.pin_joints.iter().zip(&cloth.pin_weights) {
+            for (&joint, &weight) in joints.iter().zip(weights) {
+                if weight != 0.0 {
+                    on_bone(&cloth.name, "particles.pinJoints", cloth.skin, joint)?;
+                }
+            }
+        }
+        for c in &cloth.capsules {
+            on_bone(&cloth.name, "colliders.capsules.joint", cloth.skin, c.joint)?;
+        }
+        for s in &cloth.spheres {
+            on_bone(&cloth.name, "colliders.spheres.joint", cloth.skin, s.joint)?;
+        }
+    }
+    if let Some(surface) = surface {
+        for (joints, weights) in surface.joints.iter().zip(&surface.weights) {
+            for (&joint, &weight) in joints.iter().zip(weights) {
+                if weight != 0.0 {
+                    on_bone("surface", "surface.joints", surface.skin, joint)?;
+                }
+            }
+        }
+    }
+    for (index, animation) in gltf.document.animations().enumerate() {
+        for channel in animation.channels() {
+            let target = channel.target();
+            let node = target.node();
+            if let Some(&cloth) = owner.get(&(node.index() as u32)) {
+                return Err(refuse(
+                    &cloths[cloth].name,
+                    ExportRule::GarmentBoneKeyed,
+                    format!(
+                        "animation {:?} (#{index}) keys the {:?} of garment bone {:?} (node {}), which the cloth \
+                         drives: a clip must leave the garment bones to the cloth",
+                        animation.name().unwrap_or(""),
+                        target.property(),
+                        node.name().unwrap_or(""),
+                        node.index()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_cloth(
     gltf: &gltf::Gltf,
     json: &gltf::json::Value,
@@ -641,6 +856,14 @@ fn read_cloth(
         triangle: reader.scalars("binding.triangle")?,
         barycentric: reader.rows("binding.barycentric")?,
         offset: reader.scalars("binding.offset")?,
+    };
+    let bones = GarmentBones {
+        node: reader.scalars("bones.node")?,
+        slot: Vec::new(),
+        particle: reader.scalars("bones.particle")?,
+        stencil_count: reader.scalars("bones.stencilCount")?,
+        stencil: reader.scalars("bones.stencil")?,
+        stencil_rest: reader.rows("bones.stencilRest")?,
     };
     let settled: Option<Vec<[f32; 3]>> = reader.optional_rows("particles.settled")?;
 
@@ -942,6 +1165,20 @@ fn read_cloth(
     index_in(name, "triangles", triangles.iter().flatten().copied(), n, false)?;
     index_in(name, "binding.particle", binding.particle.iter().copied(), n, true)?;
     index_in(name, "binding.triangle", binding.triangle.iter().copied(), triangles.len(), true)?;
+    disagree(
+        name,
+        &[
+            ("bones.node", bones.node.len()),
+            ("bones.particle", bones.particle.len()),
+            ("bones.stencilCount", bones.stencil_count.len()),
+        ],
+    )?;
+    disagree(
+        name,
+        &[("bones.stencil", bones.stencil.len()), ("bones.stencilRest", bones.stencil_rest.len())],
+    )?;
+    finite(name, "bones.stencilRest", flat3(&bones.stencil_rest))?;
+    check_stencils(name, &bones, n)?;
     colour_ends(name, "constraints.distance.colourEnds", &distance_colour_ends, distance)?;
     if !bend_colour_ends.is_empty() || stencils > 0 {
         colour_ends(name, "constraints.bend.colourEnds", &bend_colour_ends, stencils)?;
@@ -1063,6 +1300,7 @@ fn read_cloth(
         capsules,
         spheres,
         binding,
+        bones,
     };
     Ok((cloth, n, joints))
 }
@@ -1152,6 +1390,16 @@ pub fn read(gltf: &gltf::Gltf) -> Result<Option<ClothFile>, ExportError> {
         ));
     }
     let version = body.get("specVersion").and_then(|v| v.as_str());
+    if let Some(old) = version.filter(|v| SUPERSEDED_SPEC_VERSIONS.contains(v)) {
+        return Err(refuse(
+            "file",
+            ExportRule::SpecVersionSuperseded,
+            format!(
+                "specVersion {old:?} is an earlier golem's, this reads {SPEC_VERSION:?}: re-dress to upgrade \
+                 (dress_character writes the garment bones the game drives from the cloth)"
+            ),
+        ));
+    }
     if version != Some(SPEC_VERSION) {
         return Err(refuse(
             "file",
@@ -1287,6 +1535,7 @@ pub fn read(gltf: &gltf::Gltf) -> Result<Option<ClothFile>, ExportError> {
             }
         }
     }
+    check_bone_nodes(gltf, &mut cloths, surface.as_ref())?;
     for cloth in &cloths {
         check_garment(gltf, cloth)?;
         check_unit_scale(gltf, cloth.skin, &cloth.name)?;
