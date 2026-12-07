@@ -1,7 +1,7 @@
 //! Draws a dressed GLB on the GPU, headless, with the cloth plugin on or off, at two poses of one animated joint.
 //!
-//! It is the render check of the plugin's mesh write: Bevy must draw a garment whose `Mesh3d` was swapped for the
-//! instance's copy, whose `SkinnedMesh` was taken off and whose vertices the CPU rewrites every frame. It is not a
+//! It is the render check of the garment bones: Bevy must draw a garment that its own GPU skinning moves, with each
+//! garment bone's `Transform` written by the plugin from the cloth every frame. It is not a
 //! test and no CI job runs it (it needs a GPU: Metal on a Mac, Vulkan elsewhere). `examples/render_compare.py`
 //! judges what it writes, and the crate README says how the two are run.
 //!
@@ -31,8 +31,9 @@
 //! | `tint` | `1`: the second garment is drawn blue, so the layers can be told apart | `1` |
 //!
 //! It writes `<tag>_<pose>_<yaw>.png` for the pose `A` (settled, the animation at 0) and `B` (the animation done), and
-//! with the plugin on a `<tag>_<pose>_<yaw>.json` that holds, for each garment, where every vertex of the mesh the
-//! plugin wrote is on the picture, in pixels.
+//! with the plugin on a `<tag>_<pose>_<yaw>.json` that holds, for each garment, where every vertex of its mesh is on the
+//! picture, in pixels, skinned as the shader skins it (each joint's `GlobalTransform` times its inverse bind matrix,
+//! blended by the mesh's `JOINTS_0` and `WEIGHTS_0`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -41,7 +42,10 @@ use bevy::{
     camera::RenderTarget,
     core_pipeline::tonemapping::{DebandDither, Tonemapping},
     gltf::{GltfMaterialName, GltfPlugin},
-    mesh::{VertexAttributeValues, skinning::SkinnedMesh},
+    mesh::{
+        VertexAttributeValues,
+        skinning::{SkinnedMesh, SkinnedMeshInverseBindposes},
+    },
     prelude::*,
     render::{
         render_resource::{Extent3d, TextureFormat, TextureUsages},
@@ -287,25 +291,43 @@ fn setup(
     commands.spawn(WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset(model.0.clone()))));
 }
 
-/// Where each vertex of each garment's mesh is on the picture, in pixels from the top left.
+/// Where each vertex of each garment's mesh is on the picture, in pixels from the top left, skinned as the shader does.
 fn projection(
     cameras: &Query<(&Camera, &GlobalTransform), With<Camera3d>>,
-    garments: &Query<(&Name, &Mesh3d, &GlobalTransform)>,
+    (garments, ibms): &(Query<(&Name, &Mesh3d, &SkinnedMesh)>, Res<Assets<SkinnedMeshInverseBindposes>>),
+    gt_q: &Query<&GlobalTransform>,
     meshes: &Assets<Mesh>,
 ) -> serde_json::Value {
     let (camera, camera_at) = cameras.single().expect("one camera");
     let mut out = serde_json::Map::new();
-    for (name, mesh, at) in garments.iter().filter(|(n, ..)| n.as_str().starts_with("garment_")) {
-        let Some(VertexAttributeValues::Float32x3(p)) =
-            meshes.get(&mesh.0).and_then(|m| m.attribute(Mesh::ATTRIBUTE_POSITION))
+    for (name, mesh, skin) in garments.iter().filter(|(n, ..)| n.as_str().starts_with("garment_")) {
+        let Some(mesh) = meshes.get(&mesh.0) else { continue };
+        let (
+            Some(VertexAttributeValues::Float32x3(p)),
+            Some(VertexAttributeValues::Uint16x4(joints)),
+            Some(VertexAttributeValues::Float32x4(weights)),
+        ) = (
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION),
+            mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX),
+            mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT),
+        )
         else {
             continue;
         };
+        let ibm = ibms.get(&skin.inverse_bindposes).expect("the garment's inverse bind matrices");
+        let drawing: Vec<Mat4> =
+            skin.joints.iter().zip(ibm.iter()).map(|(j, m)| gt_q.get(*j).unwrap().to_matrix() * *m).collect();
         let px: Vec<serde_json::Value> = p
             .iter()
-            .map(|v| match camera.world_to_viewport(camera_at, at.transform_point(Vec3::from_array(*v))) {
-                Ok(s) => serde_json::json!([s.x, s.y]),
-                Err(_) => serde_json::Value::Null,
+            .zip(joints.iter().zip(weights))
+            .map(|(v, (j, w))| {
+                let at = (0..4)
+                    .map(|k| w[k] * drawing[j[k] as usize].transform_point3(Vec3::from_array(*v)))
+                    .sum::<Vec3>();
+                match camera.world_to_viewport(camera_at, at) {
+                    Ok(s) => serde_json::json!([s.x, s.y]),
+                    Err(_) => serde_json::Value::Null,
+                }
             })
             .collect();
         out.insert(name.as_str().to_owned(), px.into());
@@ -325,7 +347,7 @@ fn drive(
     skin_q: Query<&SkinnedMesh>,
     gt_q: Query<&GlobalTransform>,
     named: Query<(Entity, &Name)>,
-    garments: Query<(&Name, &Mesh3d, &GlobalTransform)>,
+    garments: (Query<(&Name, &Mesh3d, &SkinnedMesh)>, Res<Assets<SkinnedMeshInverseBindposes>>),
     cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     runtime_q: Query<&ClothRuntime>,
     mut transforms: Query<&mut Transform, Without<Camera3d>>,
@@ -469,7 +491,7 @@ fn drive(
                     let json = serde_json::json!({
                         "size": [cfg.w, cfg.h],
                         "failure": runtime_q.iter().next().and_then(|r| r.failure().map(|f| f.to_string())),
-                        "garments": projection(&cameras, &garments, &meshes),
+                        "garments": projection(&cameras, &garments, &gt_q, &meshes),
                     });
                     let path = format!("{}/{}_{name}.json", cfg.out, cfg.tag);
                     std::fs::write(&path, json.to_string()).expect("the projection file");

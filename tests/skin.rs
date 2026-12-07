@@ -374,10 +374,11 @@ fn a_cape_over_a_moving_skirt_is_held_outside_it_only_by_reading_it() {
 // (and so would pass a wrong mapping) is refused.
 // ---------------------------------------------------------------------------------------------------------------
 
-use bevy::asset::{Assets, Handle};
+use bevy::asset::Assets;
 use bevy::ecs::name::Name;
 use bevy::ecs::prelude::{Entity, With};
-use bevy::mesh::{Mesh, Mesh3d, VertexAttributeValues};
+use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
+use bevy::mesh::{Mesh, Mesh3d};
 use bevy::transform::components::{GlobalTransform, Transform};
 use bevy_drape::ClothRuntime;
 
@@ -619,6 +620,7 @@ fn turning_one_joint_at_a_time_moves_the_pins_and_the_skinned_vertices_as_the_gl
     let root =
         app.world_mut().query_filtered::<Entity, With<ClothRuntime>>().iter(app.world()).next().unwrap();
     let rest_skin = glb.skinning(&[]);
+    let mut garment_query = app.world_mut().query::<(&SkinnedMesh, &Mesh3d)>();
     // One joint of each kind that the garments hang from: a shoulder (the cape's pins), the spine and a thigh
     // (the skirt's pins and its skinned vertices).
     for name in ["mixamorig:RightShoulder", "mixamorig:Spine", "mixamorig:RightUpLeg", "mixamorig:LeftUpLeg"]
@@ -703,26 +705,33 @@ fn turning_one_joint_at_a_time_moves_the_pins_and_the_skinned_vertices_as_the_gl
                 );
             }
         }
-        // The written mesh: every vertex the cloth does not place is where the independent skin puts it.
-        let handles: Vec<Handle<Mesh>> = runtime.meshes().cloned().collect();
+        // The drawn mesh: every vertex the cloth does not place is drawn by Bevy's skin (each joint's
+        // `GlobalTransform` times its inverse bind matrix, the shader's matrices) where the independent skin puts it.
+        let garments: Vec<(SkinnedMesh, usize)> = garment_query
+            .iter(app.world())
+            .map(|(s, m)| {
+                let meshes = app.world().resource::<Assets<Mesh>>();
+                (s.clone(), meshes.get(&m.0).unwrap().count_vertices())
+            })
+            .collect();
         for (i, cloth) in clothes.iter().enumerate() {
-            let entity = app
-                .world_mut()
-                .query::<(Entity, &Mesh3d)>()
-                .iter(app.world())
-                .find(|(_, h)| h.0 == handles[i])
-                .map(|(e, _)| e)
+            let vertices = runtime.stack().layers()[i].cloth.binding.particle.len();
+            let (skin, _) =
+                garments.iter().find(|(_, n)| *n == vertices).expect("the garment's skinned mesh");
+            let ibm = app
+                .world()
+                .resource::<Assets<SkinnedMeshInverseBindposes>>()
+                .get(&skin.inverse_bindposes)
                 .unwrap();
-            let world = *app.world().get::<GlobalTransform>(entity).unwrap();
-            let meshes = app.world().resource::<Assets<Mesh>>();
-            let Some(VertexAttributeValues::Float32x3(written)) =
-                meshes.get(&handles[i]).unwrap().attribute(Mesh::ATTRIBUTE_POSITION)
-            else {
-                panic!("no positions")
-            };
+            let drawing: Vec<Mat4> = skin
+                .joints
+                .iter()
+                .zip(ibm.iter())
+                .map(|(j, ibm)| app.world().get::<GlobalTransform>(*j).unwrap().to_matrix() * *ibm)
+                .collect();
             for (v, bind, joints, weights) in &cloth.skinned {
                 let expected = blend(&m, joints, weights, *bind);
-                let drawn = world.transform_point(Vec3::from_array(written[*v]));
+                let drawn = blend(&drawing, joints, weights, *bind);
                 assert!(
                     drawn.distance(expected) < SKIN_TOL,
                     "{name}: cloth {i} vertex {v} is drawn at {drawn}, the skin has {expected}"

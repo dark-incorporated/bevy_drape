@@ -23,9 +23,8 @@ bevy = { optional = true, version = "0.20.1", default-features = false, features
     "std",                      # `Vec`, `String` and the std-only error types
     "bevy_log",                 # `error!` for a cloth that is left out, `warn_once!` for one that cannot run
     "bevy_asset",               # `LoadContext`, which the glTF hooks receive, `Assets`
-    "bevy_gltf",                # `GltfExtensionHandler`, the `gltf` crate, `NoFrustumCulling`
-    "bevy_mesh",                # `Mesh`, `SkinnedMesh`: the garment's mesh is rewritten every frame
-    "bevy_camera",              # `NoFrustumCulling`: a cloth leaves the bounds its rest mesh had
+    "bevy_gltf",                # `GltfExtensionHandler`, the `gltf` crate
+    "bevy_mesh",                # `SkinnedMesh`, `SkinnedMeshInverseBindposes`: the garment's skin, whose bones the cloth drives
     "bevy_world_serialization", # the scene a hooked glTF spawns from: components in it must be reflected
 ] }                             # https://github.com/bevyengine/bevy: the engine
 
@@ -36,7 +35,6 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "bevy_asset",
     "bevy_gltf",
     "bevy_mesh",
-    "bevy_camera",
     "bevy_world_serialization",
     "bevy_image",               # `ImagePlugin`: the fixtures carry a PNG
     "png",                      # which the glTF loader decodes

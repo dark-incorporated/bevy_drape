@@ -18,7 +18,8 @@ The crate has three layers. The **step** (`Rig`, `ClothSim`, `Pose`, `State`) is
 The **kernel** (`kernel::Kernel`, with `surface`) steps the cloths of a character together, over poses the caller has
 made, generic over `f32` and `f64`; the game's stack and the Python reference's evaluator are the same code in two
 precisions. The **runtime** (`ClothPlugin`) reads the `DARKINC_xpbd_cloth` extension that `golem_mcp`'s `dress_character` writes into a
-dressed GLB, poses the cloth from the spawned skeleton every frame, steps it, and writes the garment's mesh.
+dressed GLB, poses the cloth from the spawned skeleton every frame, steps it, and drives the garment bones from the
+cloth's particles, so Bevy's own GPU skinning draws the garment.
 
 ## Quick start (the runtime)
 
@@ -57,9 +58,13 @@ attributes once, from the `GltfPlugin` the app is built with, so this is a metho
 
    | Set | What it does |
    |---|---|
-   | `ClothSystems::Build` | For a new `ClothCharacter`: finds each garment's `SkinnedMesh`, takes its inverse bind matrices and the CPU copy of the mesh, gives this instance its own copy of the mesh asset (two spawns of one file never share a write), takes the skin off the copy, and builds a [`ClothRuntime`] on the same entity. The cloth starts at the file's settled positions carried by the pose the skeleton is in. A scene that cannot be built gets a [`ClothRejected`] and one `error!`. |
-   | `ClothSystems::Step` | Computes the world matrices of the skeleton and the garments from the *local* `Transform`s of every ancestor (the `GlobalTransform` is still last frame's), makes each joint's skinning matrix (`world * inverse bind`), and steps the stack by a whole number of 1/480 s substeps. |
-   | `ClothSystems::Write` | Writes every garment's `POSITION`, `NORMAL` and `TANGENT` into its mesh asset. |
+   | `ClothSystems::Build` | For a new `ClothCharacter`: finds each garment's `SkinnedMesh` (the file's one cloth skin: the body's joints, then each cloth's garment bones), takes its inverse bind matrices, finds the entity of each garment bone (`bones.node`), and builds a [`ClothRuntime`] on the same entity. The cloth starts at the file's settled positions carried by the pose the skeleton is in. The mesh asset is not copied or touched. A scene that cannot be built gets a [`ClothRejected`] and one `error!`. |
+   | `ClothSystems::Step` | Computes the world matrices of the skeleton and the garments from the *local* `Transform`s of every ancestor (the `GlobalTransform` is still last frame's), makes each body joint's skinning matrix (`world * inverse bind`), and steps the stack by a whole number of 1/480 s substeps. |
+   | `ClothSystems::Drive` | Drives every garment bone from the particles (spec 4.0, "The garment bones"): its rotation is the best rigid fit of its stencil's offsets now to their offsets at the draft (shape matching, [Bender et al. 2014](https://doi.org/10.1111/cgf.12346); solved as Horn's quaternion eigenproblem, [Horn 1987](https://doi.org/10.1364/JOSAA.4.000629)), in `f64`; its skinning matrix is `[R \| p - R b]` (`p` its particle, `b` its bind position); the bone's local `Transform` is that matrix times the bind pose, under its parent's world. Bevy's `TransformSystems::Propagate` and its skinning do the rest, on the GPU. |
+
+   The CPU writes no vertex: per frame the plugin touches one `Transform` a bone (79 for the cape fixture, 163 for the
+   skirt and cape) where it used to rewrite every render vertex's `POSITION`, `NORMAL` and `TANGENT` (3,597 for the
+   skirt and cape) and re-upload the mesh.
 
    Order your own systems against these sets to read or move the skeleton: whatever has moved the joints' `Transform`s
    before `Step` is what the cloth follows.
@@ -70,7 +75,7 @@ attributes once, from the `GltfPlugin` the app is built with, so this is a metho
 |---|---|---|
 | [`ClothNode`]`(usize)` | each garment node's entity | the cloth's position in the file's list (`Reflect`, registered) |
 | [`ClothCharacter`]`(Arc<ClothStack>)` | the scene root | the file's cloths, compiled (`Reflect`, opaque, registered) |
-| [`ClothRuntime`] | the scene root, once built | the instance: [`stack()`](ClothRuntime::stack), [`meshes()`](ClothRuntime::meshes), [`substeps()`](ClothRuntime::substeps), [`failure()`](ClothRuntime::failure) |
+| [`ClothRuntime`] | the scene root, once built | the instance: [`stack()`](ClothRuntime::stack), [`bones()`](ClothRuntime::bones) (each garment bone's cloth, index and entity), [`substeps()`](ClothRuntime::substeps), [`failure()`](ClothRuntime::failure) |
 | [`ClothRejected`]`(String)` | the scene root | why the scene's cloth could not be built; it is not tried again |
 
 Resources: [`ClothSettings`]`{ timestep }` (set by the plugin) and [`ClothFaults`], the shared list of the refusals the
@@ -98,17 +103,20 @@ is refused.
 - **No scale.** A skinning matrix whose columns are not 1 long (to `1e-3`) is refused, at load for the file's own
   skeleton and every frame for the spawned one. A scaled scene root or joint **stops the cloth** and logs one `warn!`;
   it steps again when the scale is gone.
-- **The mesh.** The garment's `Mesh` asset must keep its CPU copy (`RenderAssetUsages::MAIN_WORLD`, which Bevy's glTF
-  loader gives by default): the runtime rewrites it every frame and Bevy re-uploads it. The copy is made at build, so the
-  glTF's own mesh is untouched.
-- **Culling.** The garment gets `NoFrustumCulling`. Bevy computes a mesh's `Aabb` once, from the mesh as loaded; the cloth leaves that box as soon as it swings, and the renderer would cull a garment whose swinging part is still on screen. The crate does not keep a per-frame `Aabb` (it would be a second pass over every vertex); the cost is that a garment is drawn even when it is off screen.
-- **The skeleton.** The hierarchy from the top of the scene to every joint and every garment must stay as it was at
-  build; moving a joint's `Transform` is fine, reparenting it is not.
-- **Normals and tangents.** Each vertex's authored normal (and tangent) is rotated by the rotation that takes its rest
-  face-normal sum to its current one, so a hard edge the artist left stays hard and a seam does not open.
-- **Rendering.** The tests are headless (`MinimalPlugins`): they check what the plugin writes into the mesh asset, in
-  world space, against the cloth's own state. A GPU draws it in `examples/render.rs` (see [Render check](#render-check)):
-  Bevy draws a garment whose `Mesh3d` the plugin swapped for the instance's copy, with the skin taken off.
+- **The garment bones are the cloth's.** Each cloth's `gb_` bones are driven every frame; a clip that keys one is
+  refused at load (`garment_bone_keyed`), because it would fight the cloth. Animate the body's joints only.
+- **Culling.** The garment is an ordinary skinned mesh: Bevy's glTF loader (its default
+  `GltfSkinnedMeshBoundsPolicy::Dynamic`) gives it per-joint bounds and refits its `Aabb` from its joints every frame,
+  the garment bones included, so a swinging cape is culled where it is, not where it was drafted.
+- **The skeleton.** The hierarchy from the top of the scene to every joint, garment bone and garment must stay as it was
+  at build; moving a body joint's `Transform` is fine, reparenting it is not.
+- **Skinning, not the cloth's surface.** Bevy blends each vertex from up to four bones (linear blend skinning), so the
+  drawn garment is the bones' approximation of the cloth, not the particles themselves: on the fixtures, over a 50
+  degree spine turn, within the budget golem drafts the bones for (see [Garment bones](#garment-bones)). The particles
+  remain exact in [`ClothRuntime::stack`].
+- **Rendering.** The tests are headless (`MinimalPlugins`): they check the matrices Bevy skins with (each joint's
+  `GlobalTransform` times its inverse bind matrix) against the cloth's own state. A GPU draws it in `examples/render.rs`
+  (see [Render check](#render-check)).
 
 ## Refusals
 
@@ -121,9 +129,15 @@ A malformed extension is refused whole and by the writer's own rule names (`RULE
 `rows_not_one_per_free_particle`, `colour_ends_invalid`, `backstop_cloth_not_inner`, `backstop_rows_not_partitioned`,
 `cloth_names_no_skin`,
 `extension_required_not_used`, `backstop_surface_missing`, `surface_skin_differs`, `surface_not_read_by_any_cloth`,
-`surface_too_big`, `negative_standoff`, `surface_constant_invalid`, `surface_triangles_invalid`. This reader adds two of its own: `malformed_extension` (the JSON is not the shape the
-spec gives) and `garment_does_not_match_cloth` (the node is not a one-primitive mesh skinned by the cloth's skin, or the
-binding lacks a row for a vertex). A rig the step cannot run is refused under the step's own `RigRule` name
+`surface_too_big`, `negative_standoff`, `surface_constant_invalid`, `surface_triangles_invalid`, and the garment bones'
+`spec_version_superseded` (1.0, 2.0 and 3.0), `bone_stencil_over_limit` (24 particles a stencil),
+`bone_stencil_malformed` (fewer than 2, its own particle, or padding that is not the spec's),
+`bone_node_not_in_skin`, `bone_node_repeated`, `cloth_skin_over_joint_limit` (256 joints, Bevy's `MAX_JOINTS`). This
+reader adds three of its own: `malformed_extension` (the JSON is not the shape the
+spec gives), `garment_does_not_match_cloth` (the node is not a one-primitive mesh skinned by the cloth's skin, or the
+binding lacks a row for a vertex) and `garment_bone_keyed` (an animation channel targets a garment bone). A pin,
+capsule, sphere or skin-surface vertex weighted to a garment bone is `joint_outside_skin`: those are posed from the
+body. A rig the step cannot run is refused under the step's own `RigRule` name
 (`zero_rest_length`, `tether_anchor_not_pinned`, ...). The log line is
 
 ```text

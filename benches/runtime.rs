@@ -7,9 +7,9 @@
 //!   not rigid and the pick follows the body;
 //! * **frame**: one `App::update()` of a headless app that holds the character, with the plugin minus the same
 //!   app without it. That difference is everything the plugin adds to a frame: the world matrices of the skeleton
-//!   and the garments, the skinning matrices, the stack, the CPU skin of the vertices the cloth does not place, the
-//!   normals and tangents, and the write into the mesh asset. (It does not include the GPU upload of the mesh,
-//!   which a headless app has none of.)
+//!   and the garments, the skinning matrices, the stack, and driving the garment bones (their fit to the particles
+//!   and their `Transform`s), plus the propagation of those `Transform`s. (The GPU skinning that draws the garment
+//!   is Bevy's, and a headless app has none.)
 //!
 //! Each figure is the best of [`REPEATS`] runs of [`FRAMES`] frames after [`WARMUP_FRAMES`] warm-up frames, with the
 //! median beside it: the machine runs other jobs, and the best is the figure they touch least.
@@ -38,7 +38,7 @@ use std::time::Instant;
 const WARMUP_FRAMES: usize = 60;
 const FRAMES: usize = 120;
 const REPEATS: usize = 9;
-/// Joints of the fixtures' skin.
+/// Joints of the fixtures' body skin; the step reads no garment bone.
 const JOINTS: usize = 22;
 /// The sway's amplitude in file units and its frequency.
 const SWAY: f32 = 0.05;
@@ -167,13 +167,27 @@ fn main() {
     let skirt_cape = file("skirt_cape.glb");
     let cape = file("cape.glb");
     let traveller = file("traveller.glb");
+    let particles = |cloths: &[export::FileCloth]| cloths.iter().map(|c| c.rig.rest.len()).sum::<usize>();
     let rows = [
-        ("stack: cape (204 particles)", stack_ms(cape.cloths.clone(), cape.surface.clone())),
-        ("stack: skirt (392)", stack_ms(skirt_cape.cloths[..1].to_vec(), skirt_cape.surface.clone())),
-        ("stack: skirt + cape (596)", stack_ms(skirt_cape.cloths.clone(), skirt_cape.surface.clone())),
-        ("stack: traveller cape (204)", stack_ms(traveller.cloths.clone(), traveller.surface.clone())),
+        (format!("stack: cape ({} particles)", particles(&cape.cloths)), &cape.cloths[..], &cape.surface),
+        (
+            format!("stack: skirt ({})", particles(&skirt_cape.cloths[..1])),
+            &skirt_cape.cloths[..1],
+            &skirt_cape.surface,
+        ),
+        (
+            format!("stack: skirt + cape ({})", particles(&skirt_cape.cloths)),
+            &skirt_cape.cloths[..],
+            &skirt_cape.surface,
+        ),
+        (
+            format!("stack: traveller cape ({})", particles(&traveller.cloths)),
+            &traveller.cloths[..],
+            &traveller.surface,
+        ),
     ];
-    for (name, (best, median)) in rows {
+    for (name, cloths, surface) in rows {
+        let (best, median) = stack_ms(cloths.to_vec(), surface.clone());
         println!("{name:<34} {best:>12.3} {median:>12.3}");
     }
     for (name, glb) in
