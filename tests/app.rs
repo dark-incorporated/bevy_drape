@@ -213,7 +213,7 @@ fn a_cape_is_built_stepped_and_drawn_by_its_bones_where_the_cloth_is() {
     let offset = sway(&mut app, top, 90);
     let runtime = app.world().get::<ClothRuntime>(root).unwrap();
     assert_eq!(runtime.substeps() - before, 90 * 8, "a fixed 1/60 s frame is eight substeps");
-    let drawn = check_drawn(&mut app, root, offset);
+    let drawn = check_drawn(&app, root, offset);
     assert_eq!(drawn.counts, [317, 0, 0], "the cape's vertices are its particles");
     assert!(drawn.moved > MIN_MOVE, "the cloth should have moved against the garment's rest: {drawn:?}");
     assert!(drawn.p95 <= SKIN_P95_TOL && drawn.worst <= SKIN_WORST_TOL, "{drawn:?}");
@@ -235,7 +235,7 @@ fn a_skirt_vertex_is_a_particle_a_triangle_or_skinned_and_each_is_drawn_where_th
     assert_eq!(layers.len(), 2);
     assert!(!layers[1].cloth.sim_rows.is_empty(), "the cape reads the skirt's surface");
     assert_eq!(runtime.bones().count(), 112 + 51, "the skirt's and the cape's garment bones");
-    let drawn = check_drawn(&mut app, root, offset);
+    let drawn = check_drawn(&app, root, offset);
     assert_eq!(drawn.counts.iter().sum::<usize>(), 3393 + 204);
     assert!(
         drawn.counts[1] > 0,
@@ -263,7 +263,7 @@ fn two_spawns_of_one_file_drive_their_own_bones() {
     let offsets: Vec<Vec3> =
         roots.iter().map(|&r| app.world().get::<GlobalTransform>(r).unwrap().translation()).collect();
     for (root, at) in roots.iter().zip(offsets) {
-        let drawn = check_drawn(&mut app, *root, at);
+        let drawn = check_drawn(&app, *root, at);
         assert!(drawn.p95 <= SKIN_P95_TOL && drawn.worst <= SKIN_WORST_TOL, "{drawn:?}");
     }
     assert!(offset.length() > 0.0);

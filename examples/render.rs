@@ -291,10 +291,16 @@ fn setup(
     commands.spawn(WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset(model.0.clone()))));
 }
 
+/// The garments and their inverse bind matrices, which `projection` skins with.
+type Garments<'w, 's> = (
+    Query<'w, 's, (&'static Name, &'static Mesh3d, &'static SkinnedMesh)>,
+    Res<'w, Assets<SkinnedMeshInverseBindposes>>,
+);
+
 /// Where each vertex of each garment's mesh is on the picture, in pixels from the top left, skinned as the shader does.
 fn projection(
     cameras: &Query<(&Camera, &GlobalTransform), With<Camera3d>>,
-    (garments, ibms): &(Query<(&Name, &Mesh3d, &SkinnedMesh)>, Res<Assets<SkinnedMeshInverseBindposes>>),
+    (garments, ibms): &Garments,
     gt_q: &Query<&GlobalTransform>,
     meshes: &Assets<Mesh>,
 ) -> serde_json::Value {
@@ -347,7 +353,7 @@ fn drive(
     skin_q: Query<&SkinnedMesh>,
     gt_q: Query<&GlobalTransform>,
     named: Query<(Entity, &Name)>,
-    garments: (Query<(&Name, &Mesh3d, &SkinnedMesh)>, Res<Assets<SkinnedMeshInverseBindposes>>),
+    garments: Garments,
     cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     runtime_q: Query<&ClothRuntime>,
     mut transforms: Query<&mut Transform, Without<Camera3d>>,

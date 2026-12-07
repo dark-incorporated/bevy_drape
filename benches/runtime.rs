@@ -5,6 +5,8 @@
 //! * **stack**: the pose layer, the skin pick and the step for one frame (8 substeps, every cloth of the character,
 //!   one thread), with the skeleton swaying 5 cm at 1 Hz and its odd joints turning a little, so that the skin is
 //!   not rigid and the pick follows the body;
+//! * **bones**: the fit of every garment bone of the character to its stencil, on the stack's state after that
+//!   motion (the arithmetic of `ClothSystems::Drive`, without the `Transform` writes);
 //! * **frame**: one `App::update()` of a headless app that holds the character, with the plugin minus the same
 //!   app without it. That difference is everything the plugin adds to a frame: the world matrices of the skeleton
 //!   and the garments, the skinning matrices, the stack, and driving the garment bones (their fit to the particles
@@ -25,12 +27,12 @@ use bevy::ecs::prelude::{Entity, With};
 use bevy::gltf::gltf::Gltf;
 use bevy::image::{CompressedImageFormatSupport, CompressedImageFormats, ImagePlugin};
 use bevy::mesh::MeshPlugin;
-use bevy::prelude::{MinimalPlugins, Startup};
+use bevy::prelude::{IntoScheduleConfigs, MinimalPlugins, PostUpdate, Startup};
 use bevy::transform::TransformPlugin;
 use bevy::transform::components::Transform;
 use bevy::world_serialization::{WorldAssetRoot, WorldSerializationPlugin};
 use bevy_drape::skin::Skinning;
-use bevy_drape::{ClothPlugin, ClothRuntime, ClothStack, ClothTimestep, export};
+use bevy_drape::{ClothPlugin, ClothRuntime, ClothStack, ClothSystems, ClothTimestep, export};
 use common::*;
 use std::hint::black_box;
 use std::time::Instant;
@@ -80,7 +82,11 @@ fn turned(angle: f32, x: f32) -> Skinning {
     [[c, 0.0, s, x], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, c, 0.0]]
 }
 
-fn stack_ms(cloths: Vec<export::FileCloth>, surface: Option<export::SkinSurface>) -> (f64, f64) {
+/// The stack's figure and the bones' figure: the bones are fit on the state the stack's motion leaves.
+fn stack_ms(
+    cloths: Vec<export::FileCloth>,
+    surface: Option<export::SkinSurface>,
+) -> ((f64, f64), (f64, f64)) {
     let count = cloths.len();
     let mut stack = ClothStack::new(cloths, surface).unwrap();
     let still: Skinning = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
@@ -90,7 +96,7 @@ fn stack_ms(cloths: Vec<export::FileCloth>, surface: Option<export::SkinSurface>
         let r: Vec<&[Skinning]> = mats.iter().map(|m| m.as_slice()).collect();
         stack.place(&r, &joints).unwrap();
     }
-    measure(|frame| {
+    let stepped = measure(|frame| {
         for m in mats.iter_mut() {
             for (joint, matrix) in m.iter_mut().enumerate() {
                 *matrix = turned(if joint % 2 == 1 { 0.2 * sway(frame) } else { 0.0 }, sway(frame));
@@ -99,10 +105,30 @@ fn stack_ms(cloths: Vec<export::FileCloth>, surface: Option<export::SkinSurface>
         let r: Vec<&[Skinning]> = mats.iter().map(|m| m.as_slice()).collect();
         stack.step(&r, &joints, 8).unwrap();
         black_box(&stack);
-    })
+    });
+    let fitted = measure(|_| {
+        for layer in stack.layers() {
+            let bones = &layer.cloth.bones;
+            for g in 0..bones.len() {
+                black_box(bones.skinning(g, &layer.state.x, [0.0; 3]));
+            }
+        }
+    });
+    (stepped, fitted)
 }
 
-fn app(file: &str, plugin: bool) -> App {
+/// What the measured app runs.
+#[derive(Clone, Copy, PartialEq)]
+enum Run {
+    /// No cloth plugin: the scene and Bevy's own systems.
+    Bare,
+    /// The plugin.
+    Plugin,
+    /// The plugin with `ClothSystems::Drive` never run: the bones stay at bind.
+    Undriven,
+}
+
+fn app(file: &str, run: Run) -> App {
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -126,18 +152,21 @@ fn app(file: &str, plugin: bool) -> App {
             ));
         },
     );
-    if plugin {
+    if run != Run::Bare {
         app.add_plugins(ClothPlugin { timestep: ClothTimestep::Fixed(STEP_S) });
+    }
+    if run == Run::Undriven {
+        app.configure_sets(PostUpdate, ClothSystems::Drive.run_if(|| false));
     }
     app.finish();
     app.cleanup();
     app
 }
 
-fn frame_ms(file: &str, plugin: bool) -> (f64, f64) {
-    let mut app = app(file, plugin);
+fn frame_ms(file: &str, run: Run) -> (f64, f64) {
+    let mut app = app(file, run);
     let loaded = update_until(&mut app, |app| {
-        if plugin {
+        if run != Run::Bare {
             runtimes(app) == 1
         } else {
             app.world_mut()
@@ -154,7 +183,7 @@ fn frame_ms(file: &str, plugin: bool) -> (f64, f64) {
         app.world_mut().get_mut::<Transform>(top).unwrap().translation.x = sway(frame);
         app.update();
     });
-    if plugin {
+    if run != Run::Bare {
         assert!(
             app.world_mut().query::<&ClothRuntime>().iter(app.world()).next().unwrap().failure().is_none()
         );
@@ -187,21 +216,25 @@ fn main() {
         ),
     ];
     for (name, cloths, surface) in rows {
-        let (best, median) = stack_ms(cloths.to_vec(), surface.clone());
+        let bones: usize = cloths.iter().map(|c| c.bones.len()).sum();
+        let ((best, median), (fit_best, fit_median)) = stack_ms(cloths.to_vec(), surface.clone());
         println!("{name:<34} {best:>12.3} {median:>12.3}");
+        let fit = format!("  bones: {bones}");
+        println!("{fit:<34} {fit_best:>12.3} {fit_median:>12.3}");
     }
     for (name, glb) in
         [("cape", "cape.glb"), ("skirt + cape", "skirt_cape.glb"), ("traveller", "traveller.glb")]
     {
-        let (with_b, with_m) = frame_ms(glb, true);
-        let (base_b, base_m) = frame_ms(glb, false);
-        println!("{:<34} {:>12.3} {:>12.3}", format!("frame: {name}, plugin"), with_b, with_m);
-        println!("{:<34} {:>12.3} {:>12.3}", format!("frame: {name}, no plugin"), base_b, base_m);
-        println!(
-            "{:<34} {:>12.3} {:>12.3}",
-            format!("frame: {name}, plugin adds"),
-            with_b - base_b,
-            with_m - base_m
-        );
+        let (with_b, with_m) = frame_ms(glb, Run::Plugin);
+        let (base_b, base_m) = frame_ms(glb, Run::Bare);
+        let (still_b, still_m) = frame_ms(glb, Run::Undriven);
+        let row = |what: &str, best: f64, median: f64| {
+            println!("{:<34} {best:>12.3} {median:>12.3}", format!("frame: {name}, {what}"));
+        };
+        row("plugin", with_b, with_m);
+        row("no plugin", base_b, base_m);
+        row("plugin adds", with_b - base_b, with_m - base_m);
+        row("plugin, no Drive", still_b, still_m);
+        row("Drive adds", with_b - still_b, with_m - still_m);
     }
 }

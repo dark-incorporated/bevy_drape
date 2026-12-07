@@ -203,19 +203,53 @@ cloth in `f64` (an evaluator, a Python binding) builds in seconds, not with the 
 (`app`, `export`, `headless`, `refusal`, `skin`) are `required-features = ["bevy"]`; `golden`, `pick`, `rig` and `kernel`
 run without it.
 
+## Garment bones
+
+`examples/dump.rs` writes, for every frame, the particles and the matrices Bevy's skin draws each garment with (each
+joint's `GlobalTransform` times its inverse bind matrix, after propagation). `tests/bones_parity.py`, written apart from
+the Rust in numpy, drives every bone again from the file's `bones` block with the spec's singular value decomposition
+(the crate solves Horn's eigenproblem instead) and compares. Each fixture, 30 frames at rest and then the spine turned
+50 degrees about Y over 120 frames at a fixed 1/60 s (121 frames recorded), on `big`:
+
+```sh
+cargo run --release --example dump -- glb=tests/fixtures/skirt_cape.glb out=/tmp/skirt_cape.json bone=mixamorig:Spine axis=y deg=50 frames=120 settle=30
+python3 tests/bones_parity.py tests/fixtures/skirt_cape.glb /tmp/skirt_cape.json
+```
+
+| Cloth (fixture) | Bones | Bone matrices, worst: translation / rotation (limit 1e-5, 1e-5 rad) | Skinned vertices, worst (limit 1e-5) | Skinned vs the old CPU rewrite: P95 / worst |
+|---|---|---|---|---|
+| `garment_0_cape` (`cape`) | 79 | 5.96e-7 / 2.50e-7 rad | 1.62e-7 | 0.41 / 1.14 mm |
+| `garment_0_skirt` (`skirt_cape`) | 112 | 4.19e-7 / 3.00e-7 rad | 1.30e-7 | 0.95 / 5.54 mm |
+| `garment_1_cape` (`skirt_cape`) | 51 | 5.55e-7 / 2.27e-7 rad | 1.54e-7 | 0.29 / 1.54 mm |
+| `garment_2_cape` (`traveller`) | 51 | 5.93e-7 / 2.13e-7 rad | 1.60e-7 | 0.37 / 1.23 mm |
+
+The deviations are in file units (the fixtures' unit is the dressing's metre times 0.55, so the skirt's worst is
+10.1 mm of the dressing). The last column compares each vertex the cloth places (a particle, or a proxy triangle's
+point plus its offset along the unit normal: where the CPU used to write it) with where the bones skin it, over all 121
+frames; golem drafts the bones for a 95th percentile of 4 mm and a worst of 15 mm. It is reported, not tuned. The
+parity is `f32` against `f64`: the bones are fit in `f64` and Bevy's matrices are `f32`.
+
 ## Cost
 
-`cargo bench --bench runtime` (release), one character, one thread, per 60 Hz frame, on `big` (x86-64) with the fixtures:
+`cargo bench --bench runtime` (release), one character, one thread, per 60 Hz frame, best of 9 runs of 120 frames, on
+`big` (x86-64, 24 threads, load average 4 to 7 from other jobs, under a 10 GiB cap) with the 4.0 fixtures:
 
-| | stack (pose layer + step) | whole frame, plugin adds |
-|---|---|---|
-| cape, 204 particles | 0.19 ms | 0.22 ms |
-| skirt, 392 | 0.45 ms | |
-| skirt + cape, 596 | 0.65 ms | 0.92 ms |
+| | stack (pose layer, pick, step) | bones fit | whole frame, plugin adds | of it, `Drive` |
+|---|---|---|---|---|
+| cape, 317 particles, 79 bones | 1.71 ms | 0.069 ms | 1.79 ms | 0.078 ms |
+| skirt, 392, 112 bones | 2.03 ms | 0.097 ms | | |
+| skirt + cape, 596, 163 bones | 2.84 ms | 0.142 ms | 3.01 ms | 0.155 ms |
+| traveller's cape, 204, 51 bones | 1.89 ms | 0.044 ms | 1.95 ms | 0.046 ms |
 
-"Plugin adds" is an `App::update()` with the plugin minus the same app without it: it includes the world matrices, the
-CPU skin of the vertices the cloth does not place, normals, tangents and the write into the mesh asset (3393 + 204
-vertices for the last row). It does not include the GPU upload, which a headless app has none of.
+"Plugin adds" is an `App::update()` with the plugin minus the same app without it. "Of it, `Drive`" is the plugin
+minus the plugin with `ClothSystems::Drive` never run: the fit, the `Transform` writes and their propagation. The CPU
+rewrite it replaced (`ClothSystems::Write`, on the same fixtures and frames: `main` at `3a19c18` with its spec version
+set to 4.0, so that it reads these files and leaves the bones at bind) took
+0.002 to 0.022 ms for the cape (317 vertices, every one a particle), 0.26 to 0.28 ms for the skirt and cape (3,597
+vertices, 2,916 on proxy triangles) and 0.006 to 0.016 ms for the traveller's cape; its whole frame was 1.74, 3.13 and
+1.92 ms. So the bones cost a cape about 0.06 ms more of CPU a frame and save the skirt and cape about 0.11 ms. Neither
+figure counts the GPU: the rewrite also re-uploaded every written mesh each frame, which the bones do not, and Bevy's
+skinning now draws the garment.
 `cargo bench --bench step` prints the step alone for 196 to 3600 particles with every constraint type.
 
 ## Tests
@@ -230,10 +264,13 @@ vertices for the last row). It does not include the GPU upload, which a headless
 - `tests/pick.rs`: the two pick goldens (a sleeve swept through a layer of cloth; two non-adjacent triangles a few micrometres apart in distance) and a prefix case, replayed in `f64` bit for bit and in `f32` (same face, plane within tolerance), and the refusal of a surface with a triangle of no area.
 - `tests/rig.rs`: one case for each rule a rig can break.
 - `tests/export.rs`: one case for each rule of the file format, by tampering with a fixture; the writer's names.
-- `tests/skin.rs`: the pose layer; a cape held outside a moving skirt only by reading it; and single joints turned one at a time (a shoulder, the spine, each thigh) with the pins, capsule ends, backstop rows (each row's plane against a brute-force nearest triangle over the independently posed surface, written in the test, in `f64`, with the same quantum) and the CPU-skinned vertices of the written mesh compared with a linear-blend skin written in the test from the GLB's own `JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices` and node tree, to 1e-4 (a wrong joint or bind matrix fails it).
-- `tests/app.rs`: a fixture loaded on a `MinimalPlugins` app; every vertex of the written mesh drawn where the cloth is,
-  to 0.1 mm, as a particle, on a proxy triangle and by the CPU's skin; two spawns with their own meshes; a scaled scene.
-- `tests/headless.rs`: 240 frames with no `WARN` and no `ERROR`. `tests/refusal.rs`: a malformed extension logs one
+- `tests/skin.rs`: the pose layer; a cape held outside a moving skirt only by reading it; and single joints turned one at a time (a shoulder, the spine, each thigh) with the pins, capsule ends, backstop rows (each row's plane against a brute-force nearest triangle over the independently posed surface, written in the test, in `f64`, with the same quantum) and the body-weighted vertices of the garment, drawn through Bevy's own skinning matrices, compared with a linear-blend skin written in the test from the GLB's own `JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices` and node tree, to 1e-4 (a wrong joint or bind matrix fails it).
+- `tests/app.rs`: a fixture loaded on a `MinimalPlugins` app, the skeleton swayed; for every garment bone, Bevy's skinning
+  matrix (`GlobalTransform` times inverse bind) carries its bind position onto its particle to 1e-5 and is a rotation
+  to 1e-5; every garment vertex Bevy's skin draws, against where the binding puts it, within golem's bone budget (95th
+  percentile 4 mm, worst 15 mm); the mesh asset not copied and not written; two spawns that drive their own bones; a
+  scaled scene.
+- `tests/headless.rs`: 240 frames of each fixture with no `WARN` and no `ERROR`. `tests/refusal.rs`: a malformed extension logs one
   `error!` naming the field, and the garment loads without cloth. `tests/golem_attributes.rs`: a fixture given
   `_GOLEM_HM08` loads with no `WARN` and the ids in its mesh when the plugin is given `with_golem_attributes`, and with
   Bevy's warning when it is not.
@@ -243,6 +280,7 @@ vertices for the last row). It does not include the GPU upload, which a headless
 `examples/render.rs` (feature `render`, not part of CI: it needs a GPU) draws a dressed GLB offscreen with `DefaultPlugins`,
 with the plugin on or off, at two poses of one animated joint, and writes PNGs. `examples/render_compare.py` judges them
 against limits written at the top of the file. What it was run on, once, on the Metal Mac (Apple M4 Pro), at Bevy 0.20.1,
+with spec 3.0, when the CPU rewrote the garment's vertices (not run again since the garment bones: it needs the Mac's GPU),
 with the `skirt_cape` fixture with its body (`tests/fixtures/make_fixture.py` writes it; the fixture here has no body mesh),
 the spine turned 50 degrees about Y over 120 frames at a fixed 1/60 s, seen from 30 and 150 degrees round from the front:
 
@@ -265,6 +303,9 @@ python3 examples/render_compare.py frames skirt_cape_with_body.glb
 ```
 
 ### Against the reference, over the same motion
+
+(These numbers were measured on the spec 3.0 fixtures. Spec 4.0 changed how the garment is drawn, not the step: the
+`f64` goldens replay bit for bit.)
 
 The render once showed a few millimetres of skin through the skirt at the right hip in the turned front view, with the
 plugin on and not with it off. That came from the backstop rows' blended normals and is gone (below). `examples/dump.rs` (headless, no GPU, no feature) runs the plugin over the same motion (31 frames at
