@@ -186,6 +186,8 @@ fn load(name: &str) -> Golden {
                 target: target[f].clone(),
                 backstop_position: bp[f].clone(),
                 backstop_normal: bn[f].clone(),
+                backstop_pinched: vec![false; bn[f].len()],
+                backstop_goal: vec![[0.0; 3]; bn[f].len()],
                 capsule_a: ca[f].clone(),
                 capsule_b: cb[f].clone(),
                 sphere_centre: sc[f].clone(),

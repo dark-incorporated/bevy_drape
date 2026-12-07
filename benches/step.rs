@@ -226,6 +226,8 @@ fn build(columns: usize, rows: usize, scenario: Scenario) -> Case {
         target: rest,
         backstop_position: vec![[0.0, -0.03, 0.0]; free.len()],
         backstop_normal: vec![[0.0, 1.0, 0.0]; free.len()],
+        backstop_pinched: vec![false; free.len()],
+        backstop_goal: vec![[0.0; 3]; free.len()],
         capsule_a,
         capsule_b,
         sphere_centre: vec![],

@@ -21,6 +21,15 @@ pub struct Pose<T> {
     pub backstop_position: Vec<[T; 3]>,
     /// Its normal, `K`. Unit length at a pose (the interpolated one is not exactly).
     pub backstop_normal: Vec<[T; 3]>,
+    /// Whether each backstop row is pinched between two parts of the skin that face each other, `K`: its particle is
+    /// then put at its `backstop_goal` after the colliders (Baraff, Witkin & Kass 2003, "Untangling cloth", DOI
+    /// 10.1145/882262.882357, section 4.2: collision flypapering). The kernel decides it once a window
+    /// ([`crate::surface::pinch`]) and writes it at both ends; the step reads the window's end. A row that reads a
+    /// cloth below is never pinched.
+    pub backstop_pinched: Vec<bool>,
+    /// Where a pinched row's particle is put, `K`, interpolated like every other array; zero in a row that is not
+    /// pinched.
+    pub backstop_goal: Vec<[T; 3]>,
     /// One end of each capsule, `C`.
     pub capsule_a: Vec<[T; 3]>,
     /// The other end, `C`.
@@ -73,7 +82,7 @@ impl fmt::Display for PoseError {
 impl std::error::Error for PoseError {}
 
 impl<T: Real> Pose<T> {
-    /// A pose with the right number of rows for `rig`, all at the origin.
+    /// A pose with the right number of rows for `rig`, all at the origin, and no row pinched.
     pub fn zeros(rig: &Rig<T>) -> Self {
         let a = rig.arrays();
         let row = |n: usize| vec![[T::ZERO; 3]; n];
@@ -81,6 +90,8 @@ impl<T: Real> Pose<T> {
             target: row(a.rest.len()),
             backstop_position: row(a.backstop_particle.len()),
             backstop_normal: row(a.backstop_particle.len()),
+            backstop_pinched: vec![false; a.backstop_particle.len()],
+            backstop_goal: row(a.backstop_particle.len()),
             capsule_a: row(a.capsule_radius_m.len()),
             capsule_b: row(a.capsule_radius_m.len()),
             sphere_centre: row(a.sphere_radius_m.len()),
@@ -94,6 +105,8 @@ impl<T: Real> Pose<T> {
             ("target", self.target.len(), a.rest.len()),
             ("backstop_position", self.backstop_position.len(), a.backstop_particle.len()),
             ("backstop_normal", self.backstop_normal.len(), a.backstop_particle.len()),
+            ("backstop_pinched", self.backstop_pinched.len(), a.backstop_particle.len()),
+            ("backstop_goal", self.backstop_goal.len(), a.backstop_particle.len()),
             ("capsule_a", self.capsule_a.len(), a.capsule_radius_m.len()),
             ("capsule_b", self.capsule_b.len(), a.capsule_radius_m.len()),
             ("sphere_centre", self.sphere_centre.len(), a.sphere_radius_m.len()),
@@ -112,6 +125,8 @@ impl<T: Real> Pose<T> {
             target: c(&self.target),
             backstop_position: c(&self.backstop_position),
             backstop_normal: c(&self.backstop_normal),
+            backstop_pinched: self.backstop_pinched.clone(),
+            backstop_goal: c(&self.backstop_goal),
             capsule_a: c(&self.capsule_a),
             capsule_b: c(&self.capsule_b),
             sphere_centre: c(&self.sphere_centre),
@@ -130,6 +145,8 @@ impl<T: Real> Pose<T> {
         lerp(&a.target, &b.target, t, &mut out.target);
         lerp(&a.backstop_position, &b.backstop_position, t, &mut out.backstop_position);
         lerp(&a.backstop_normal, &b.backstop_normal, t, &mut out.backstop_normal);
+        out.backstop_pinched.clone_from(&b.backstop_pinched);
+        lerp(&a.backstop_goal, &b.backstop_goal, t, &mut out.backstop_goal);
         lerp(&a.capsule_a, &b.capsule_a, t, &mut out.capsule_a);
         lerp(&a.capsule_b, &b.capsule_b, t, &mut out.capsule_b);
         lerp(&a.sphere_centre, &b.sphere_centre, t, &mut out.sphere_centre);

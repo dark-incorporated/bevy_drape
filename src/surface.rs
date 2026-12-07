@@ -22,7 +22,12 @@
 //! The plane is a continuous function of the particle's position, so a held pose cannot settle into a cycle between two
 //! triangles that are nearly as far (the rule that took one nearest triangle did, at 0.01 to 0.15 mm a frame).
 //!
-//! There is no search radius. The nearest distance, and then every triangle in the band, is found exactly by a bounding
+//! A row whose particle sits between two parts of the skin that face each other, as the belly and the raised thigh do
+//! in a sit, is pinched ([`pinch`]): no one plane keeps it out of both, and the plane picked each frame flips between
+//! them, so the step does not push it but carries it with the two surfaces (Baraff, Witkin & Kass 2003, "Untangling
+//! cloth", DOI 10.1145/882262.882357, section 4.2, collision flypapering).
+//!
+//! There is no search radius for the plane. The nearest distance, and then every triangle in the band, is found exactly by a bounding
 //! volume hierarchy built once over the rest surface and refitted to every pose: a box is skipped only when no triangle
 //! in it can be nearer than the best found (or, for the band, inside the band). A triangle of exactly no area in a
 //! pose is refused by name, as is a vertex with no normal.
@@ -39,6 +44,20 @@ const MAX_DEPTH: usize = 40;
 /// 179.9 degrees: the surface folds back on itself there and has no smooth normal. The reference's
 /// `SMOOTH_NORMAL_MIN`.
 pub const SMOOTH_NORMAL_MIN: f64 = 1.0e-3;
+
+/// How far from the particle, in metres, a triangle may be and still pinch it ([`pinch`]): twice the standoff a
+/// garment keeps from the skin (golem's `BACKSTOP_STANDOFF_M`, 10 mm), so a particle held at its standoff from one
+/// surface is pinched once the other comes within its own standoff of the cloth. Baraff, Witkin & Kass 2003 (DOI
+/// 10.1145/882262.882357), section 4.4: a particle is pinched when it is "in close proximity to multiple distinct
+/// surfaces".
+pub const PINCH_REACH_M: f64 = 0.02;
+/// Two triangles are distinct surfaces when their unit normals are at least 45 degrees apart: the cosine of the angle
+/// between them is at most this. Baraff, Witkin & Kass 2003, section 4.4: one surface folded back on itself pinches
+/// when its parts have "reasonably opposing" normals. Measured on the sit of golem issue 328 (hip and knee 60 and 90
+/// degrees, skirt and dress, three bodies): at 90 degrees the crease between the side of the hip and the top of the
+/// thigh, about 60 degrees, was not pinched and its plane flipped 40 to 67 degrees a frame (10 mm a frame); at 30
+/// degrees one skirt still moved 0.42 mm a frame; at 45 degrees all twelve came to rest.
+pub const PINCH_OPPOSE_COS: f64 = core::f64::consts::FRAC_1_SQRT_2;
 
 /// Why a pose of the surface gives no plane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -574,4 +593,124 @@ pub fn blend_plane<T: Real>(
         return Err(SurfaceError::NoBlendedNormal { triangle: candidates.first().map_or(0, |c| c.triangle) });
     }
     Ok((point, [direction[0] / length, direction[1] / length, direction[2] / length]))
+}
+
+/// A triangle within [`PINCH_REACH_M`] of a particle: the weights `(v, w)` of its nearest point and the distance to it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Near<T> {
+    /// The triangle.
+    pub triangle: u32,
+    /// The weights of the nearest point: `a + (b - a) v + (c - a) w`.
+    pub v: T,
+    /// See `v`.
+    pub w: T,
+    /// The distance from the particle to that point.
+    pub distance: T,
+}
+
+/// The unit normal of the triangle `a`, `b`, `c` in that winding. The surface was refitted, so it has area.
+#[inline]
+fn face_normal<T: Real>(a: [T; 3], b: [T; 3], c: [T; 3]) -> [T; 3] {
+    let e1 = sub(b, a);
+    let e2 = sub(c, a);
+    let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+    let length = dot(n, n).sqrt();
+    [n[0] / length, n[1] / length, n[2] / length]
+}
+
+/// Where a pinched particle goes over the window, or `None` when it is not pinched.
+///
+/// The particle at `p` (its position at the window's start) is pinched when, among the triangles of the first `limit`
+/// of `next` (the surface at the window's end) less than [`PINCH_REACH_M`] from it, there are two that face each
+/// other (Baraff, Witkin & Kass 2003, DOI 10.1145/882262.882357, section 4.4): `A`, the nearest, and `B`, the nearest
+/// of the others whose unit face normal is at least 45 degrees from `A`'s (cosine at most [`PINCH_OPPOSE_COS`]) and
+/// that lie in front of each other (`B`'s nearest point is on the outer side of `A`'s plane, and `A`'s of `B`'s). A
+/// tie in distance goes to the lower triangle index.
+///
+/// The goal is BWK's eq. (2) with eq. (1)'s goal for each surface: the particle's place relative to each of the two
+/// is fixed at the window's start and carried to its end, `g = (p + (q1 - q0)) + (n1 - n0) h`, where `q0`, `n0` and
+/// `q1`, `n1` are the nearest point (at the same weights on the same triangle) and its smooth normal ([`plane_at`]
+/// with no standoff) on `prev` and on `next`, and `h = (p - q0) . n0` is the particle's height above that surface;
+/// the goal is the mean of the two, `(g_A + g_B) / 2`. Like the paper's, the rule keeps no history: it is decided
+/// again every window. `near` is scratch, cleared first.
+#[allow(clippy::too_many_arguments)]
+pub fn pinch<T: Real>(
+    topology: &Topology,
+    bvh: &Bvh,
+    prev: &Posed<T>,
+    next: &Posed<T>,
+    p: [T; 3],
+    limit: u32,
+    area_min: T,
+    near: &mut Vec<Near<T>>,
+) -> Result<Option<[T; 3]>, SurfaceError> {
+    near.clear();
+    if bvh.nodes.is_empty() {
+        return Ok(None);
+    }
+    let reach = T::from_f64(PINCH_REACH_M);
+    let corners = |t: u32| topology.triangles[t as usize].map(|v| next.vertices[v as usize]);
+    let mut stack = [0_u32; MAX_DEPTH];
+    let mut top = 1;
+    while top > 0 {
+        top -= 1;
+        let node = bvh.nodes[stack[top] as usize];
+        if node.lowest >= limit || box_gap(&next.boxes[stack[top] as usize], p) >= reach {
+            continue;
+        }
+        if node.count > 0 {
+            for &t in &bvh.order[node.first as usize..(node.first + node.count) as usize] {
+                if t < limit {
+                    let [a, b, c] = corners(t);
+                    let (distance, v, w) = distance_to(p, a, b, c);
+                    if distance < reach {
+                        near.push(Near { triangle: t, v, w, distance });
+                    }
+                }
+            }
+        } else {
+            stack[top] = node.right;
+            stack[top + 1] = node.left;
+            top += 2;
+        }
+    }
+    if near.len() < 2 {
+        return Ok(None);
+    }
+    near.sort_unstable_by_key(|n| n.triangle);
+    let mut first = 0;
+    for (k, n) in near.iter().enumerate() {
+        if n.distance < near[first].distance {
+            first = k;
+        }
+    }
+    let at = |n: &Near<T>| {
+        let [a, b, c] = corners(n.triangle);
+        (point_at(a, b, c, n.v, n.w), face_normal(a, b, c))
+    };
+    let (qa, na) = at(&near[first]);
+    let oppose = T::from_f64(PINCH_OPPOSE_COS);
+    let mut second: Option<usize> = None;
+    for (k, n) in near.iter().enumerate() {
+        if k == first || second.is_some_and(|s| near[s].distance <= n.distance) {
+            continue;
+        }
+        let (qb, nb) = at(n);
+        if dot(na, nb) <= oppose && dot(sub(qb, qa), na) > T::ZERO && dot(sub(qa, qb), nb) > T::ZERO {
+            second = Some(k);
+        }
+    }
+    let Some(second) = second else {
+        return Ok(None);
+    };
+    let carried = |n: Near<T>| -> Result<[T; 3], SurfaceError> {
+        let (q0, n0) = plane_at(topology, &prev.vertices, n.triangle, limit, n.v, n.w, T::ZERO, area_min)?;
+        let (q1, n1) = plane_at(topology, &next.vertices, n.triangle, limit, n.v, n.w, T::ZERO, area_min)?;
+        let h = dot(sub(p, q0), n0);
+        Ok(core::array::from_fn(|k| (p[k] + (q1[k] - q0[k])) + (n1[k] - n0[k]) * h))
+    };
+    let ga = carried(near[first])?;
+    let gb = carried(near[second])?;
+    let half = T::from_f64(0.5);
+    Ok(Some(core::array::from_fn(|k| (ga[k] + gb[k]) * half)))
 }

@@ -29,7 +29,11 @@
 //! 5. **max distance**: the same, round the skinned position;
 //! 6. **backstop**: a particle behind the offset plane is pushed to it along the normal;
 //! 7. **capsules**, then **spheres**, in listed order: a free particle inside one is pushed out to its surface;
-//! 8. **velocity**: `v = ((p - x) / dt) (1 - damping dt)`, and `x = p`.
+//! 8. **flypaper**: the particle of a pinched backstop row (`backstop_pinched`) is put at its `backstop_goal`, the
+//!    two surfaces that pinch it carrying it (Baraff, Witkin & Kass 2003, "Untangling cloth", DOI
+//!    10.1145/882262.882357, section 4.2): a particle between two parts of the body that face each other has no
+//!    plane to be pushed out along, and one plane picked a frame does not stay put while the parts close;
+//! 9. **velocity**: `v = ((p - x) / dt) (1 - damping dt)`, and `x = p`.
 //!
 //! The tethers come after the distance and bend constraints and before the colliders, which must win: a
 //! particle inside the body is worse than one past its tether (the reference's revision log has the
@@ -72,6 +76,8 @@ pub struct FrameReport {
     pub max_distance_pulls: u32,
     /// Backstop pushes.
     pub backstop_pushes: u32,
+    /// Particles put at their pinched row's goal, once a substep each.
+    pub flypapered: u32,
 }
 
 /// A frame the step cannot run.
@@ -361,7 +367,15 @@ impl<T: Real> ClothSim<T> {
             report.sphere_pushes[c] += pushes;
         }
 
-        // 8. Velocity.
+        // 8. Flypaper: a pinched row's particle goes to its goal, after every collider, so nothing moves it off.
+        for (row, &i) in a.backstop_particle.iter().enumerate() {
+            if pose.backstop_pinched[row] {
+                report.flypapered += 1;
+                p[i as usize] = pose.backstop_goal[row];
+            }
+        }
+
+        // 9. Velocity.
         for i in 0..p.len() {
             for k in 0..3 {
                 v[i][k] = ((p[i][k] - x[i][k]) / *dt) * *damping;

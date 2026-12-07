@@ -226,6 +226,8 @@ pub struct Kernel<T: Real, C> {
     reader: Option<usize>,
     /// A row's candidates while its plane is made.
     candidates: Vec<surface::Candidate<T>>,
+    /// A row's triangles within the pinch reach while its pinch is decided.
+    near: Vec<surface::Near<T>>,
 }
 
 impl<T: Real, C> Kernel<T, C> {
@@ -286,7 +288,7 @@ impl<T: Real, C> Kernel<T, C> {
             });
         }
         let before = layers.iter().map(|l| l.state.x.clone()).collect();
-        Ok(Self { layers, before, skin, reader, candidates: Vec::new() })
+        Ok(Self { layers, before, skin, reader, candidates: Vec::new(), near: Vec::new() })
     }
 
     /// The layers, inner first.
@@ -410,6 +412,22 @@ impl<T: Real, C> Kernel<T, C> {
                     .map_err(fault)?;
                     layer.end.backstop_position[row as usize] = point;
                     layer.end.backstop_normal[row as usize] = normal;
+                    let pinched = surface::pinch(
+                        &skin.topology,
+                        &skin.bvh,
+                        &skin.prev,
+                        &skin.next,
+                        p,
+                        b.surface_triangles,
+                        area,
+                        &mut self.near,
+                    )
+                    .map_err(fault)?;
+                    let (start, end) = pinched.map_or(([T::ZERO; 3], [T::ZERO; 3]), |goal| (p, goal));
+                    layer.start.backstop_pinched[row as usize] = pinched.is_some();
+                    layer.end.backstop_pinched[row as usize] = pinched.is_some();
+                    layer.start.backstop_goal[row as usize] = start;
+                    layer.end.backstop_goal[row as usize] = end;
                 }
             }
             for read in &layer.reads {
