@@ -233,6 +233,53 @@ point plus its offset along the unit normal: where the CPU used to write it) wit
 frames; golem drafts the bones for a 95th percentile of 4 mm and a worst of 15 mm. It is reported, not tuned. The
 parity is `f32` against `f64`: the bones are fit in `f64` and Bevy's matrices are `f32`.
 
+## Game parity with golem's preview
+
+golem bakes a preview of every animated dressed file (`<name>.preview.glb`): its own `f64` solve of the same kernel,
+the garment bones keyed at 60 Hz, for Blender, which cannot run the cloth. `examples/parity.rs` checks that a game shows
+what that preview shows (`Ladvien/golem_mcp` #279). It plays the game file headless with the plugin and Bevy's
+`AnimationPlayer`, replays the preview's stated schedule (the bind-pose ramp and the lead-in cycles), and compares
+every garment bone, frame by frame, with the preview's keys. It refuses a preview that another bevy_drape commit
+solved.
+
+The bounds are per garment and clip:
+
+- The 95th percentile over every bone and frame is at most 0.5 mm and 5e-3 rad.
+- Every bone-frame is within 1 mm and 1e-2 rad, or within the preview's own spread where that is larger. The spread
+  is the largest distance of the preview from four members of its conditioning ensemble. golem bakes each member with
+  its drive moved by K = 26 float32 ulps per joint-matrix entry. K is measured: the smallest K whose spread reaches
+  the game's P95 on the walk, for every garment.
+- A garment whose spread is over the floor on more than 1% of its bone-frames is refused for that clip as
+  `reference_ill_conditioned` and is not asserted. That share is read from the preview and its ensemble alone, never
+  from the game.
+
+```sh
+cargo run --release --example parity -- glb=walk_turn.glb out=parity.json   # the preview and its ensemble beside it
+cargo run --release --example parity -- ensemble                            # K and the seeds golem must bake
+```
+
+Measured on bmb at 0f95fd0, with golem's `scripts/game_parity.py` fixtures. walk is the benchmark's walk, as a loop.
+walk_turn is a one-shot that turns 150 degrees in 0.57 s. The game's distance from the preview:
+
+| Body, garment | Clip | Position P95 / max (mm) | Rotation P95 (rad) | Envelope share | Verdict |
+|---|---|---|---|---|---|
+| regular_female, skirt | walk | 0.0044 / 0.018 | 3.7e-5 | 0 | pass |
+| regular_female, cape | walk | 0.0122 / 0.030 | 9.6e-5 | 0 | pass |
+| regular_female, skirt | walk_turn | 0.0050 / 0.043 | 4.4e-5 | 0 | pass |
+| regular_female, cape | walk_turn | 0.183 / 10.7 | 2.7e-3 | 0.083 | refused |
+| regular_male, skirt | walk | 0.0040 / 0.013 | 3.3e-5 | 0 | pass |
+| regular_male, cape | walk | 0.0191 / 0.037 | 8.9e-5 | 0 | pass |
+| regular_male, skirt | walk_turn | 0.0044 / 0.089 | 3.5e-5 | 0 | pass |
+| regular_male, cape | walk_turn | 0.0117 / 0.051 | 8.2e-5 | 0 | pass |
+| nora, cape | walk | 0.0128 / 0.024 | 1.1e-4 | 0 | pass |
+| nora, cape | walk_turn | 0.0112 / 0.033 | 9.3e-5 | 0 | pass |
+| theo, cape | walk | 0.0069 / 0.014 | 6.2e-5 | 0 | pass |
+| theo, cape | walk_turn | 0.0091 / 0.037 | 8.6e-5 | 0 | pass |
+
+The refused cape's corner bone snaps in the turn: in the game at frame 288 (10.7 mm from the preview), and in the
+ensemble at frames 290-294 (14-32 mm, by seed). It is the same snap, a few frames apart, so the preview does not pin
+its timing down.
+
 ## Cost
 
 `cargo bench --bench runtime` (release), one character, one thread, per 60 Hz frame: the median and the 95th percentile
