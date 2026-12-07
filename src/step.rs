@@ -332,15 +332,21 @@ impl<T: Real> ClothSim<T> {
             }
         }
 
-        // 7. Capsules in listed order, then spheres.
+        // 7. Capsules in listed order, then spheres. A particle outside the capsule's box is not pushed by the
+        // exact test either, so it is skipped (`capsule_box`).
         for (c, &radius) in a.capsule_radius_m.iter().enumerate() {
             let (ca, cb) = (pose.capsule_a[c], pose.capsule_b[c]);
             let ab = sub(cb, ca);
             let ab2 = dot(ab, ab);
+            let (low, high) = capsule_box(ca, cb, radius);
             let mut pushes = 0;
             for i in 0..p.len() {
-                if w[i] > T::ZERO {
-                    let along = dot(sub(p[i], ca), ab) / ab2;
+                let at = p[i];
+                let outside = (at[0] < low[0] || at[0] > high[0])
+                    || (at[1] < low[1] || at[1] > high[1])
+                    || (at[2] < low[2] || at[2] > high[2]);
+                if w[i] > T::ZERO && !outside {
+                    let along = dot(sub(at, ca), ab) / ab2;
                     // min(max(along, 0), 1), with a NaN (a capsule of no length) left as it is.
                     let along = if along < T::ZERO { T::ZERO } else { along };
                     let along = if along > T::ONE { T::ONE } else { along };
@@ -385,4 +391,30 @@ fn push_out<T: Real>(p: &mut [T; 3], nearest: [T; 3], radius: T) -> u32 {
     } else {
         0
     }
+}
+
+/// How much wider than its radius a capsule's box is, as a fraction of the box's size (the largest coordinate of the
+/// capsule's ends, plus the radius). The rounding of the capsule test moves its nearest point and its distance by a
+/// few units in the last place of those coordinates: at most about 5e-7 of them in `f32` (2^-24 a rounding, a handful
+/// of roundings) and far less in `f64`. This is 200 times that, so the box never cuts off a particle the test pushes.
+const CAPSULE_BOX_SLACK: f64 = 1.0e-4;
+
+/// The box round the capsule from `a` to `b` of `radius`, as its lowest and highest corners: a particle outside it is
+/// farther from the segment than `radius` on one axis alone, so the capsule test does not push it. A capsule with a NaN
+/// gives a box that skips nothing the test would push: the test pushes nothing with a NaN.
+#[inline(always)]
+fn capsule_box<T: Real>(a: [T; 3], b: [T; 3], radius: T) -> ([T; 3], [T; 3]) {
+    let mut size = T::ZERO;
+    for v in a.into_iter().chain(b) {
+        if v > size {
+            size = v;
+        }
+        if -v > size {
+            size = -v;
+        }
+    }
+    let reach = radius + T::from_f64(CAPSULE_BOX_SLACK) * (size + radius);
+    let low = core::array::from_fn(|k| (if b[k] < a[k] { b[k] } else { a[k] }) - reach);
+    let high = core::array::from_fn(|k| (if b[k] > a[k] { b[k] } else { a[k] }) + reach);
+    (low, high)
 }
