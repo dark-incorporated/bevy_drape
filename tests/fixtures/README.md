@@ -13,9 +13,11 @@ Most of each file is the skin surface (the body, and the skinned layers below a 
 
 ## Provenance
 
-- **Writer:** `Ladvien/golem_mcp` at `9c64b25` (branch `fix/groove-plane-321`, issue #321): spec version 4.1, whose
-  skin rows' planes stand the standoff off a groove's walls; the draft's standoffs and settled state are that rule's.
-  The cloth step was solved through `golem_drape` built against this crate's `fix/groove-plane` branch. Spec 4.0
+- **Writer:** `Ladvien/golem_mcp` at `b572b605` (branch `fix/groove-plane-321`, issue #321): spec version 4.1, whose
+  skin rows' planes stand the standoff off a groove's walls, a wall's share of the offset fading from 75 to 90 degrees
+  off the row's normal; the draft's standoffs and settled state are that rule's. Regenerated at that commit, the three
+  files are byte for byte the ones `9c64b25` (the same rule without the fade) wrote. The cloth step was solved through
+  `golem_drape` built against this crate's `fix/groove-plane` branch. Spec 4.0
   (`ac3d4ae`, issue #275) added the garment bones (`bones`: each bone's node, its particle, and a stencil of up to 24
   particles with their offsets at the draft), and every simulated garment's mesh is skinned to one cloth skin: the
   body's 22 joints, then each cloth's `gb_` bones in layer order. The skin surface is held once (the root `surface`
