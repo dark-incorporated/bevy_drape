@@ -146,6 +146,15 @@ fn brute_plane(
         walls.push((weight, at_point, normal));
     }
     let (point, normal) = (point / total, (direction / total).normalize());
+    let offsets: Vec<(f64, f64)> = walls
+        .iter()
+        .map(|&(weight, on, n)| {
+            (weight, normal.dot(p) - n.dot(p - on) / n.dot(normal).max(75.0_f64.to_radians().cos()))
+        })
+        .collect();
+    let mean = offsets.iter().map(|(w, d)| w * d).sum::<f64>() / total;
+    let offset = mean + offsets.iter().map(|(w, d)| w * (d - mean)).fold(0.0, f64::max);
+    let point = point + normal * (offset - normal.dot(point));
     (
         (
             Vec3::new(point.x as f32, point.y as f32, point.z as f32),
