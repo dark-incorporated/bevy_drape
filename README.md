@@ -231,25 +231,49 @@ parity is `f32` against `f64`: the bones are fit in `f64` and Bevy's matrices ar
 
 ## Cost
 
-`cargo bench --bench runtime` (release), one character, one thread, per 60 Hz frame, best of 9 runs of 120 frames, on
-`big` (x86-64, 24 threads, load average 4 to 7 from other jobs, under a 10 GiB cap) with the 4.0 fixtures:
+`cargo bench --bench runtime` (release), one character, one thread, per 60 Hz frame: the median and the 95th percentile
+of 1,080 frames after 60 warm-up frames, the median of three runs, on `big` (x86-64, 24 threads, load average 3.6 to 4.4
+from other jobs) with the 4.0 fixtures:
 
-| | stack (pose layer, pick, step) | bones fit | whole frame, plugin adds | of it, `Drive` |
-|---|---|---|---|---|
-| cape, 317 particles, 79 bones | 1.71 ms | 0.069 ms | 1.79 ms | 0.078 ms |
-| skirt, 392, 112 bones | 2.03 ms | 0.097 ms | | |
-| skirt + cape, 596, 163 bones | 2.84 ms | 0.142 ms | 3.01 ms | 0.155 ms |
-| traveller's cape, 204, 51 bones | 1.89 ms | 0.044 ms | 1.95 ms | 0.046 ms |
+| | particles | skin rows | skin surface: vertices / triangles | stack (pose layer, pick, step): median / P95 | bones fit | whole frame, plugin adds: median / P95 | of it, `Drive` |
+|---|---|---|---|---|---|---|---|
+| cape, 79 bones | 317 | 243 | 6,066 / 12,128 | 0.96 / 1.04 ms | 0.069 ms | 1.05 / 1.13 ms | 0.078 ms |
+| skirt, 112 bones | 392 | 364 | 9,381 / 12,269 | 1.14 / 1.18 ms | 0.097 ms | | |
+| skirt + cape, 163 bones | 596 | 479 | 9,381 / 12,269 | 1.60 / 1.65 ms | 0.141 ms | 1.75 / 1.83 ms | 0.167 ms |
+| traveller's cape, 51 bones | 204 | 137 | 12,846 / 25,329 | 1.19 / 1.46 ms | 0.044 ms | 1.25 / 1.51 ms | 0.053 ms |
 
 "Plugin adds" is an `App::update()` with the plugin minus the same app without it. "Of it, `Drive`" is the plugin
-minus the plugin with `ClothSystems::Drive` never run: the fit, the `Transform` writes and their propagation. The CPU
-rewrite it replaced (`ClothSystems::Write`, on the same fixtures and frames: `main` at `3a19c18` with its spec version
-set to 4.0, so that it reads these files and leaves the bones at bind) took
-0.002 to 0.022 ms for the cape (317 vertices, every one a particle), 0.26 to 0.28 ms for the skirt and cape (3,597
-vertices, 2,916 on proxy triangles) and 0.006 to 0.016 ms for the traveller's cape; its whole frame was 1.74, 3.13 and
-1.92 ms. So the bones cost a cape about 0.06 ms more of CPU a frame and save the skirt and cape about 0.11 ms. Neither
-figure counts the GPU: the rewrite also re-uploaded every written mesh each frame, which the bones do not, and Bevy's
-skinning now draws the garment.
+minus the plugin with `ClothSystems::Drive` never run (medians): the fit, the `Transform` writes and their propagation.
+
+**What the stack's cost scales with.** Timed piece by piece on the skirt and cape (the pieces add up to the stack):
+
+- **The skin pick, about half.** Every frame, each skin row finds the triangles of the posed skin surface nearest its
+  particle, exactly, by a walk of the bounding volume tree: 1.7 to 2.1 µs a row on the 12k-triangle fixtures and 4.6 µs
+  on the traveller's 25k triangles, because the walk meets every triangle about as near the particle as the nearest
+  one (18 to 52 of them) and a finer surface has more of them. Then each row blends its candidates' planes at the
+  window's two ends (about 8%). So: skin rows, times the surface's density near the cloth.
+- **The substeps, about a quarter.** Eight a frame, each over every constraint and every capsule-particle pair (28
+  capsules here: 14,056 pairs for the skirt and cape, about 0.17 ms of it).
+- **Posing the skin surface and refitting its tree, about an eighth:** every vertex and triangle of the surface each
+  frame, whatever the cloth covers (0.2 ms at 12k triangles, 0.45 ms at the traveller's 25k).
+
+The figures this section gave before spec 3.0 (0.19 ms for a 204-particle cape, 0.65 ms for the 596-particle skirt and
+cape) were measured at `4b6042e` (spec 1.0), when a skin backstop row's plane was skinned from the joints and nothing
+was picked. From `8935da7` (spec 3.0) every skin row picks on the skin surface every frame, and at `3a19c18` the same
+596 particles took 2.9 ms. Nearly half of that was waste: the pick walked the tree twice a row, the blend recomputed
+each vertex normal for every candidate on both poses, and every particle was tested against every capsule. Those are
+gone (the same bits: the goldens and a hash of every state and plane over 1,200 frames are unchanged); on these
+fixtures, back to back, the stack went from 1.71 / 1.87 ms (median / P95) to 0.96 / 1.04 ms for the cape, 2.85 / 2.95
+to 1.60 / 1.65 ms for the skirt and cape, and 1.90 / 2.43 to 1.19 / 1.46 ms for the traveller's cape
+(`dark-incorporated/bevy_drape` issue 11).
+
+The CPU rewrite the bones replaced (`ClothSystems::Write`: `main` at `3a19c18` with its spec version set to 4.0, so that
+it reads these files and leaves the bones at bind; best of 9 runs of 120 frames, before the pick was made cheaper)
+took 0.002 to 0.022 ms for the cape (317 vertices, every one a particle), 0.26 to 0.28 ms for the skirt and cape (3,597
+vertices, 2,916 on proxy triangles) and 0.006 to 0.016 ms for the traveller's cape, against 0.078, 0.155 and 0.046 ms
+for `Drive` measured the same way. So the bones cost a cape about 0.06 ms more of CPU a frame and save the skirt and
+cape about 0.11 ms. Neither figure counts the GPU: the rewrite also re-uploaded every written mesh each frame, which
+the bones do not, and Bevy's skinning now draws the garment.
 `cargo bench --bench step` prints the step alone for 196 to 3600 particles with every constraint type.
 
 ## Tests
