@@ -1,5 +1,5 @@
-//! What the integration tests share: an app that loads a fixture through Bevy's glTF loader, and the means to
-//! tamper with a fixture's JSON.
+//! What the integration tests share: an app that loads a fixture through Bevy's glTF loader, the means to tamper with a
+//! fixture's JSON, and a capture of the log.
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
@@ -8,13 +8,17 @@ use bevy::asset::{AssetPlugin, AssetServer};
 use bevy::ecs::prelude::{Commands, Entity, Res, Resource, With};
 use bevy::gltf::{GltfAssetLabel, GltfPlugin};
 use bevy::image::{CompressedImageFormatSupport, CompressedImageFormats, ImagePlugin};
+use bevy::log::tracing::subscriber::set_global_default;
+use bevy::log::tracing_subscriber::{self, fmt::MakeWriter};
 use bevy::mesh::MeshPlugin;
 use bevy::prelude::{MinimalPlugins, Startup};
 use bevy::transform::TransformPlugin;
 use bevy::world_serialization::{WorldAssetRoot, WorldSerializationPlugin};
-use bevy_drape::{ClothPlugin, ClothRuntime, ClothTimestep};
+use bevy_drape::{ClothPlugin, ClothRuntime, ClothTimestep, GolemAttributes};
 use core::time::Duration;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// One frame at 60 Hz, seconds.
 pub const STEP_S: f32 = 1.0 / 60.0;
@@ -39,8 +43,14 @@ fn spawn(mut commands: Commands, assets: Res<AssetServer>, file: Res<ModelFile>,
     }
 }
 
-/// An app that spawns `file` (relative to `dir`) `copies` times, with the cloth plugin on a fixed 60 Hz step.
+/// An app that spawns `file` (relative to `dir`) `copies` times, with the cloth plugin on a fixed 60 Hz step and golem's
+/// vertex attributes registered, as a game loads golem's files.
 pub fn app_in(dir: &Path, file: &str, copies: usize, timestep: ClothTimestep) -> App {
+    app_loading(dir, file, copies, timestep, GltfPlugin::default().with_golem_attributes())
+}
+
+/// [`app_in`] with the glTF plugin given.
+pub fn app_loading(dir: &Path, file: &str, copies: usize, timestep: ClothTimestep, gltf: GltfPlugin) -> App {
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -48,7 +58,7 @@ pub fn app_in(dir: &Path, file: &str, copies: usize, timestep: ClothTimestep) ->
         AssetPlugin { file_path: dir.to_string_lossy().into_owned(), ..Default::default() },
         MeshPlugin,
         ImagePlugin::default(),
-        GltfPlugin::default(),
+        gltf,
         WorldSerializationPlugin,
         ClothPlugin { timestep },
     ))
@@ -122,4 +132,41 @@ pub fn tampered(name: &str, edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8
 /// The extension's first cloth.
 pub fn cloth(json: &mut serde_json::Value) -> &mut serde_json::Value {
     &mut json["extensions"]["DARKINC_xpbd_cloth"]["cloths"][0]
+}
+
+/// The log of this process, captured. A global subscriber is installed once for a process, so a test binary that
+/// reads the log holds one test.
+#[derive(Clone, Default)]
+pub struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    /// A capture installed as the process's global subscriber.
+    pub fn install() -> Self {
+        let log = Self::default();
+        set_global_default(tracing_subscriber::fmt().with_writer(log.clone()).with_ansi(false).finish())
+            .unwrap();
+        log
+    }
+
+    /// Everything logged so far.
+    pub fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for Log {
+    type Writer = Log;
+    fn make_writer(&'a self) -> Log {
+        self.clone()
+    }
 }

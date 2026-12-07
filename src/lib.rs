@@ -2,6 +2,7 @@
 //!
 //! `ClothPlugin` is the runtime (feature `bevy`, on by default): it reads the `DARKINC_xpbd_cloth` extension of a dressed GLB (see `export`),
 //! poses the cloth from the spawned skeleton, steps it and writes the garment's mesh; the README has the contract.
+//! [`GolemAttributes`] registers the vertex attributes golem writes beside glTF's own on Bevy's `GltfPlugin`.
 //!
 //! Under it, the step is plain functions with no `App` in sight: build a [`Rig`] from its arrays, compile it into a
 //! [`ClothSim`], and give [`ClothSim::step_frame`] a [`State`] and the [`Pose`] the body has at the start and the
@@ -62,6 +63,8 @@ pub mod export;
 mod garment;
 #[cfg(feature = "bevy")]
 mod gltf;
+#[cfg(feature = "bevy")]
+mod golem;
 pub mod kernel;
 mod pose;
 mod real;
@@ -77,6 +80,8 @@ pub mod surface;
 
 #[cfg(feature = "bevy")]
 pub use gltf::{ClothFault, ClothFaults, ClothGltfHandler};
+#[cfg(feature = "bevy")]
+pub use golem::{ATTRIBUTE_GOLEM_HM08, GolemAttributes};
 pub use kernel::{Kernel, KernelError};
 pub use pose::{Pose, PoseError, triangle_plane};
 pub use real::Real;

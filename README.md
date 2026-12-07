@@ -23,11 +23,12 @@ dressed GLB, poses the cloth from the spawned skeleton every frame, steps it, an
 ## Quick start (the runtime)
 
 ```rust,ignore
+use bevy::gltf::GltfPlugin;
 use bevy::prelude::*;
-use bevy_drape::ClothPlugin;
+use bevy_drape::{ClothPlugin, GolemAttributes};
 
 App::new()
-    .add_plugins((DefaultPlugins, ClothPlugin::default()))
+    .add_plugins((DefaultPlugins.set(GltfPlugin::default().with_golem_attributes()), ClothPlugin::default()))
     .add_systems(Startup, |mut commands: Commands, assets: Res<AssetServer>| {
         commands.spawn(WorldAssetRoot(assets.load(GltfAssetLabel::Scene(0).from_asset("dressed.glb"))));
     })
@@ -36,6 +37,14 @@ App::new()
 
 That is all. A GLB without the extension loads as it always did. A GLB whose extension is malformed loads without its
 cloth and logs one `error!` naming the cloth, the rule and the field (see [Refusals](#refusals)).
+
+`with_golem_attributes` registers the vertex attribute golem writes beside glTF's own, `_GOLEM_HM08` (each vertex's
+index in MPFB2's base mesh, on the `Body`, `Teeth`, `Tongue` and `Lashes` of every character built by
+`create_character_base` and every file made from it). golem's tools read it back from the files they return, so the
+files keep it. Without the registration Bevy drops it and logs `Unknown vertex attribute _GOLEM_HM08` for each mesh
+that has it; with it, the mesh holds it as `ATTRIBUTE_GOLEM_HM08` (`Float32`). Bevy gives its glTF loader the
+attributes once, from the `GltfPlugin` the app is built with, so this is a method on that plugin, not something
+`ClothPlugin` can do for you.
 
 ## What the plugin does
 
@@ -211,7 +220,9 @@ vertices for the last row). It does not include the GPU upload, which a headless
 - `tests/app.rs`: a fixture loaded on a `MinimalPlugins` app; every vertex of the written mesh drawn where the cloth is,
   to 0.1 mm, as a particle, on a proxy triangle and by the CPU's skin; two spawns with their own meshes; a scaled scene.
 - `tests/headless.rs`: 240 frames with no `WARN` and no `ERROR`. `tests/refusal.rs`: a malformed extension logs one
-  `error!` naming the field, and the garment loads without cloth.
+  `error!` naming the field, and the garment loads without cloth. `tests/golem_attributes.rs`: a fixture given
+  `_GOLEM_HM08` loads with no `WARN` and the ids in its mesh when the plugin is given `with_golem_attributes`, and with
+  Bevy's warning when it is not.
 
 ## Render check
 

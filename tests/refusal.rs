@@ -8,38 +8,13 @@ mod common;
 
 use bevy::asset::Assets;
 use bevy::ecs::prelude::Entity;
-use bevy::log::tracing::subscriber::set_global_default;
-use bevy::log::tracing_subscriber::{self, fmt::MakeWriter};
 use bevy::mesh::{Mesh, Mesh3d};
 use bevy_drape::{ClothCharacter, ClothFaults, ClothRuntime, ClothTimestep};
 use common::*;
-use std::io::Write;
-use std::sync::{Arc, Mutex};
-
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Log {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Log {
-    type Writer = Log;
-    fn make_writer(&'a self) -> Log {
-        self.clone()
-    }
-}
 
 #[test]
 fn a_negative_inverse_mass_is_one_error_and_a_garment_without_cloth() {
-    let log = Log::default();
-    set_global_default(tracing_subscriber::fmt().with_writer(log.clone()).with_ansi(false).finish()).unwrap();
+    let log = Log::install();
     // `particles.inverseMass` is accessor 10 of the cape fixture: make its type the wrong one (a UNSIGNED_INT).
     let bytes = tampered("cape.glb", |json| {
         let accessor = cloth(json)["particles"]["inverseMass"].as_u64().unwrap() as usize;
@@ -72,7 +47,7 @@ fn a_negative_inverse_mass_is_one_error_and_a_garment_without_cloth() {
     assert_eq!(faults[0].rule, "accessor_type_mismatch");
     assert_eq!(faults[0].cloth, "garment_0_cape");
     assert!(faults[0].detail.contains("particles.inverseMass"), "{}", faults[0].detail);
-    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let text = log.text();
     let errors: Vec<&str> = text.lines().filter(|l| l.contains("ERROR")).collect();
     assert_eq!(errors.len(), 1, "{text}");
     for needle in [
