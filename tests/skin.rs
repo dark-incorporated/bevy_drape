@@ -89,8 +89,10 @@ fn closest_point(p: DVec3, [a, b, c]: [DVec3; 3]) -> DVec3 {
 /// The plane a skin row with the particle at `x` reads on the surface `end` (the first `limit` triangles of
 /// `surface.triangles`), made on `at` for its point and normal, by brute force in f64 apart from the crate: the distance
 /// to every triangle, the candidates within `pick_band` of the nearest with their smoothstep weights, each one's Phong
-/// normal from the area-weighted vertex normals and point moved `standoff` out, and their weighted mean. Returns the plane
-/// and the nearest distance.
+/// normal from the area-weighted vertex normals and point moved `standoff` out, the weighted mean of the normals, and
+/// the weighted mean of the points moved along it onto the groove offset (`m + max(0, max w (d - m))` over each
+/// candidate's offset `d` where the line from `x` along the normal meets its plane, the cosine held at least cos 75
+/// degrees). Returns the plane and the nearest distance.
 fn brute_plane(
     surface: &SkinSurface,
     end: &[Vec3],
@@ -106,6 +108,7 @@ fn brute_plane(
     let nearest = distances.iter().copied().fold(f64::INFINITY, f64::min);
     let band = f64::from(surface.pick_band);
     let (mut point, mut direction, mut total) = (DVec3::ZERO, DVec3::ZERO, 0.0);
+    let mut walls = Vec::new();
     for (t, &distance) in distances.iter().enumerate() {
         let s = (1.0 - (distance - nearest) / band).clamp(0.0, 1.0);
         let weight = s * s * (3.0 - 2.0 * s);
@@ -136,9 +139,11 @@ fn brute_plane(
             + vertex_normal(at, corners[1]) * v
             + vertex_normal(at, corners[2]) * w;
         let normal = blend.normalize();
-        point += (a * u + b * v + c * w + normal * f64::from(standoff)) * weight;
+        let at_point = a * u + b * v + c * w + normal * f64::from(standoff);
+        point += at_point * weight;
         direction += normal * weight;
         total += weight;
+        walls.push((weight, at_point, normal));
     }
     let (point, normal) = (point / total, (direction / total).normalize());
     (

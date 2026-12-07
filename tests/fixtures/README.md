@@ -5,21 +5,23 @@ that made them. Nothing here is hand-edited.
 
 | File | Bytes | sha256 | Outfit | Cloths (particles, garment bones) |
 |---|---|---|---|---|
-| `cape.glb` | 737,372 | `bae27650407d506a61bcf46994de830beca8af26dfeb2cca771aa299cbf3855b` | cape | `garment_0_cape` (317, 79); the cloth skin has 101 joints |
-| `skirt_cape.glb` | 1,418,560 | `67818a94a00e3f6907013a3ced0e3a86f77bb02ab689044be06f70c8ba7d197e` | skirt, then cape | `garment_0_skirt` (392, 112), `garment_1_cape` (204, 51); the cape's backstop reads 23 rows of the skirt; the cloth skin has 185 joints |
-| `traveller.glb` | 1,816,516 | `9818ab507ca5838da352dbc66982d72af9e4b0e57346a6184d438eb6def7bd62` | top, jacket, cape | `garment_2_cape` (204, 51); the top and the jacket are skinned, so the cape's skin surface is the body, the top and the jacket; the cloth skin has 73 joints |
+| `cape.glb` | 737,372 | `f592a9c208af66d10c502ac7bcac6f4f046d51eb72c009f3b3dcb364bc2f7889` | cape | `garment_0_cape` (317, 79); the cloth skin has 101 joints |
+| `skirt_cape.glb` | 1,418,560 | `0ad658846dea274d1df569285337a77f8d06268f223caf86c99c8888d36b421e` | skirt, then cape | `garment_0_skirt` (392, 112), `garment_1_cape` (204, 51); the cape's backstop reads 23 rows of the skirt; the cloth skin has 185 joints |
+| `traveller.glb` | 1,816,516 | `4e9311848030a8cd78164274d2d1b6e391ef361052ef733b402aad21e1b816d5` | top, jacket, cape | `garment_2_cape` (204, 51); the top and the jacket are skinned, so the cape's skin surface is the body, the top and the jacket; the cloth skin has 73 joints |
 
 Most of each file is the skin surface (the body, and the skinned layers below a cloth, once) and one 181,178-byte PNG (the cotton base colour), which is how golem writes it.
 
 ## Provenance
 
-- **Writer:** `Ladvien/golem_mcp` at `ac3d4ae` (branch `feat/cloth-spec-4`, issue #275): spec version 4.0. Each cloth
-  carries its garment bones (`bones`: each bone's node, its particle, and a stencil of up to 24 particles with their
-  offsets at the draft), and every simulated garment's mesh is skinned to one cloth skin: the body's 22 joints, then each
-  cloth's `gb_` bones in layer order. The skin surface is held once (the root `surface` block, with `pickBand`) and each
-  cloth names how many of its first triangles it reads (`backstop.skin.surfaceTriangles`). The reader refuses 3.0 and
-  older by name (`spec_version_superseded`). If the merged writer differs from that commit, regenerate and replace the
-  sha256 values above.
+- **Writer:** `Ladvien/golem_mcp` at `9c64b25` (branch `fix/groove-plane-321`, issue #321): spec version 4.1, whose
+  skin rows' planes stand the standoff off a groove's walls; the draft's standoffs and settled state are that rule's.
+  The cloth step was solved through `golem_drape` built against this crate's `fix/groove-plane` branch. Spec 4.0
+  (`ac3d4ae`, issue #275) added the garment bones (`bones`: each bone's node, its particle, and a stencil of up to 24
+  particles with their offsets at the draft), and every simulated garment's mesh is skinned to one cloth skin: the
+  body's 22 joints, then each cloth's `gb_` bones in layer order. The skin surface is held once (the root `surface`
+  block, with `pickBand`) and each cloth names how many of its first triangles it reads
+  (`backstop.skin.surfaceTriangles`). The reader refuses 4.0 and older by name (`spec_version_superseded`). If the
+  merged writer differs from that commit, regenerate and replace the sha256 values above.
 - **Body:** the evaluator's `regular_male`, put in a GLB by `write_body_glb` of golem's `tests/test_dressing.py`: scaled by
   0.55, turned 30 degrees about the vertical, Y up, 22 joints. The fixtures' gravity is therefore `(0, -5.3955, 0)`
   (9.81 x 0.55).

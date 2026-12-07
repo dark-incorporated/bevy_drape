@@ -231,6 +231,8 @@ pub struct Kernel<T: Real, C> {
     reader: Option<usize>,
     /// A row's candidates while its plane is made.
     candidates: Vec<surface::Candidate<T>>,
+    /// The candidates' walls while a plane is made.
+    walls: Vec<surface::Wall<T>>,
 }
 
 impl<T: Real, C> Kernel<T, C> {
@@ -303,7 +305,7 @@ impl<T: Real, C> Kernel<T, C> {
             });
         }
         let before = layers.iter().map(|l| l.state.x.clone()).collect();
-        Ok(Self { layers, before, skin, reader, candidates: Vec::new() })
+        Ok(Self { layers, before, skin, reader, candidates: Vec::new(), walls: Vec::new() })
     }
 
     /// The layers, inner first.
@@ -419,6 +421,8 @@ impl<T: Real, C> Kernel<T, C> {
                         &mut skin.prev_normals[set],
                         &self.candidates,
                         standoff,
+                        p,
+                        &mut self.walls,
                         area,
                     )
                     .map_err(fault)?;
@@ -430,6 +434,8 @@ impl<T: Real, C> Kernel<T, C> {
                         &mut skin.next_normals[set],
                         &self.candidates,
                         standoff,
+                        p,
+                        &mut self.walls,
                         area,
                     )
                     .map_err(fault)?;
