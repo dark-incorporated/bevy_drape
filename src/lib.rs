@@ -63,6 +63,8 @@ pub mod export;
 mod garment;
 #[cfg(feature = "bevy")]
 mod gltf;
+#[cfg(feature = "bevy")]
+mod golem;
 pub mod kernel;
 mod pose;
 mod real;

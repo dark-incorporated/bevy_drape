@@ -8,6 +8,8 @@ use bevy::asset::{AssetPlugin, AssetServer};
 use bevy::ecs::prelude::{Commands, Entity, Res, Resource, With};
 use bevy::gltf::{GltfAssetLabel, GltfPlugin};
 use bevy::image::{CompressedImageFormatSupport, CompressedImageFormats, ImagePlugin};
+use bevy::log::tracing::subscriber::set_global_default;
+use bevy::log::tracing_subscriber::{self, fmt::MakeWriter};
 use bevy::mesh::MeshPlugin;
 use bevy::prelude::{MinimalPlugins, Startup};
 use bevy::transform::TransformPlugin;
@@ -130,4 +132,41 @@ pub fn tampered(name: &str, edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8
 /// The extension's first cloth.
 pub fn cloth(json: &mut serde_json::Value) -> &mut serde_json::Value {
     &mut json["extensions"]["DARKINC_xpbd_cloth"]["cloths"][0]
+}
+
+/// The log of this process, captured. A global subscriber is installed once for a process, so a test binary that
+/// reads the log holds one test.
+#[derive(Clone, Default)]
+pub struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    /// A capture installed as the process's global subscriber.
+    pub fn install() -> Self {
+        let log = Self::default();
+        set_global_default(tracing_subscriber::fmt().with_writer(log.clone()).with_ansi(false).finish())
+            .unwrap();
+        log
+    }
+
+    /// Everything logged so far.
+    pub fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for Log {
+    type Writer = Log;
+    fn make_writer(&'a self) -> Log {
+        self.clone()
+    }
 }
