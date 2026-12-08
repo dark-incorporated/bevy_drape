@@ -2,7 +2,7 @@
 //! in Python (64-bit) against this crate's step, in 64-bit (bit for bit) and in 32-bit (within a tolerance).
 //!
 //! The files are copies of `tests/data/cloth_golden/*.json` at `Ladvien/golem_mcp`, branch `feat/outer-ceiling`
-//! (issue #327, format `cloth-golden-3`), whose `README.md` there is the format's specification. The test
+//! (issue #327 on top of #241's tapered capsules, format `cloth-golden-4`), whose `README.md` there is the format's specification. The test
 //! `the_golden_files_are_the_bytes_the_reference_wrote` pins each copy to the sha256 the writer printed and the
 //! reference's own test holds, so a copy that drifts from its source fails by name. A frame runs from the file's
 //! `start_poses[f]` to its `end_poses[f]`: a skin row's plane is picked every frame from the particles, so the
@@ -34,7 +34,7 @@
 //!
 //! * the first [`EARLY_FRAMES`] frames (the first 10, before branches can have diverged much), and
 //! * the last [`SETTLED_FRAMES`] frames, where the cloth is at rest: in the files' last frame the fastest particle
-//!   moves 2.2e-5 m, 4.8e-6 m and 9.8e-6 m (measured in PR A).
+//!   moves 2.2e-5 m, 4.5e-6 m and 9.8e-6 m (measured in PR A; capsule_push's taper in golem_mcp issue 241).
 //!
 //! *`F32_SETTLED_TOL_M` = 1e-4 m.* A step does about 60 floating point operations a particle on values up to
 //! 0.6 m. A binary32 value rounds with a relative error of at most 2^-24 = 6e-8, so one operation errs by
@@ -60,17 +60,18 @@ use bevy_drape::{ClothSim, FrameReport, Pose, Rig, RigArrays, SUBSTEP_S, SUBSTEP
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// The files' names and the sha256 `scripts/write_cloth_golden.py` printed for them (golem_mcp issue #327: format 3
-/// added the posed surfaces and the ceiling arrays; the first three's expected positions and planes are format 2's,
-/// bit for bit). The ceiling's case is a flat patch between a body plane and a V-shaped plate, not the tube in a
+/// The files' names and the sha256 `scripts/write_cloth_golden.py` printed for them (golem_mcp issue #327: format 4
+/// added the posed surfaces and the ceiling arrays to format 3, which gave a capsule a radius at each end (issue
+/// #241); the first three's expected positions are format 3's, and the ceiling's #327's before the taper, bit for
+/// bit). The ceiling's case is a flat patch between a body plane and a V-shaped plate, not the tube in a
 /// swinging cuff that golem's own ceiling test uses: the step gains energy on short hanging tubes
 /// (`dark-incorporated/bevy_drape` issue 15, `Ladvien/golem_mcp` issue 370), a defect of its own that a golden must
 /// not pin.
 const GOLDENS: [(&str, &str); 4] = [
-    ("hanging_swing", "7891e09090a10c215e865489a439172b9b466ae74bf61344fd6ecd94f1c57540"),
-    ("capsule_push", "c19c1aeec8e1687c51b9b560dd81de68bee8ed5f0a94fd316af56a3bb6d77ba8"),
-    ("tether_max_distance_backstop", "b4a1fe1c19254c99f465d00287d2ed60aecad62337bb8c23e81a16240a7576b7"),
-    ("ceiling_groove", "cd43c36455a8526ecf78b1c2b99a1582398686735946e4d4469dfbec462603f5"),
+    ("hanging_swing", "99dd3f0c6596e7b599fb88496812fa1decc29c6690b0768fa5ece0051baf66ae"),
+    ("capsule_push", "061b4a448dbd7d524a3c1535e5a74ce69531050fce1164e6cf09bb4985693777"),
+    ("tether_max_distance_backstop", "b311800d99040d9fa825b675eba5420ec4ca63bd96640103d4a405e4c15a0b72"),
+    ("ceiling_groove", "e45de9fb6014bba56856e1d27aab94a3a5f1f6360d0db3f44a0201a376ddcbff"),
 ];
 
 /// The most a particle's position may differ from the reference in the last [`SETTLED_FRAMES`] frames, in metres.
@@ -149,7 +150,7 @@ struct Golden {
 fn load(name: &str) -> Golden {
     let text = std::fs::read_to_string(path(name)).unwrap();
     let doc: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(doc["format"], "cloth-golden-3");
+    assert_eq!(doc["format"], "cloth-golden-4");
     assert_eq!(doc["case"], name);
     let constants = &doc["constants"];
     assert_eq!(constants["substeps_per_frame"].as_u64(), Some(SUBSTEPS_PER_FRAME as u64));
@@ -181,7 +182,8 @@ fn load(name: &str) -> Golden {
         backstop_offset_m: vector(&r["backstop_offset_m"]),
         ceiling_particle: ints(&r["ceiling_particle"]),
         ceiling_standoff_m: vector(&r["ceiling_standoff_m"]),
-        capsule_radius_m: vector(&r["capsule_radius_m"]),
+        capsule_radius_a_m: vector(&r["capsule_radius_a_m"]),
+        capsule_radius_b_m: vector(&r["capsule_radius_b_m"]),
         sphere_radius_m: vector(&r["sphere_radius_m"]),
     })
     .unwrap();
@@ -202,8 +204,8 @@ fn load(name: &str) -> Golden {
             per_frame("backstop_normal", a.backstop_particle.len()),
         );
         let (ca, cb, sc) = (
-            per_frame("capsule_a", a.capsule_radius_m.len()),
-            per_frame("capsule_b", a.capsule_radius_m.len()),
+            per_frame("capsule_a", a.capsule_radius_a_m.len()),
+            per_frame("capsule_b", a.capsule_radius_a_m.len()),
             per_frame("sphere_centre", a.sphere_radius_m.len()),
         );
         let (cp, cn) = (
@@ -285,7 +287,7 @@ fn the_golden_files_are_the_bytes_the_reference_wrote() {
         let hex: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex, sha256,
-            "tests/golden/{name}.json is not the file Ladvien/golem_mcp wrote (dc2b703; tether_max_distance_backstop: a9782a1, spec 4.1)"
+            "tests/golden/{name}.json is not the file Ladvien/golem_mcp wrote (spec 4.3, cloth-golden-4: issue 327's branch feat/outer-ceiling over issue 241's tapered capsules)"
         );
     }
 }
@@ -399,7 +401,7 @@ fn every_golden_exercises_the_features_it_claims() {
         let mut sim = ClothSim::new(g.rig.clone());
         let mut state = g.initial.clone();
         let mut total = FrameReport {
-            capsule_pushes: vec![0; g.rig.arrays().capsule_radius_m.len()],
+            capsule_pushes: vec![0; g.rig.arrays().capsule_radius_a_m.len()],
             sphere_pushes: vec![0; g.rig.arrays().sphere_radius_m.len()],
             ..FrameReport::default()
         };

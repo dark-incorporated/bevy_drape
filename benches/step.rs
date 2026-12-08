@@ -234,7 +234,8 @@ fn build(columns: usize, rows: usize, scenario: Scenario) -> Case {
         backstop_offset_m: vec![0.0; free.len()],
         ceiling_particle: vec![],
         ceiling_standoff_m: vec![],
-        capsule_radius_m: vec![CAPSULE_RADIUS_M; capsules],
+        capsule_radius_a_m: vec![CAPSULE_RADIUS_M; capsules],
+        capsule_radius_b_m: vec![CAPSULE_RADIUS_M; capsules],
         sphere_radius_m: vec![],
     };
 

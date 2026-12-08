@@ -101,6 +101,11 @@ fn every_file_level_rule_has_its_writers_name() {
         (
             ExportRule::SpecVersionSuperseded,
             "spec_version_superseded",
+            tampered("cape.glb", |j| j["extensions"]["DARKINC_xpbd_cloth"]["specVersion"] = json!("4.1")),
+        ),
+        (
+            ExportRule::SpecVersionSuperseded,
+            "spec_version_superseded",
             tampered("cape.glb", |j| j["extensions"]["DARKINC_xpbd_cloth"]["specVersion"] = json!("1.0")),
         ),
         (
@@ -430,10 +435,24 @@ fn the_size_limits_are_refused_by_name() {
                         ("colliders.capsules.joint", 2),
                         ("colliders.capsules.a", 12),
                         ("colliders.capsules.b", 12),
-                        ("colliders.capsules.radius", 4),
+                        ("colliders.capsules.radiusA", 4),
+                        ("colliders.capsules.radiusB", 4),
                     ],
                     33,
                 );
+            }),
+        ),
+        (
+            // The first capsule's radius at its end `a` widened past its length: its end sphere holds the other.
+            ExportRule::CapsuleEndInsideOther,
+            with(&|j, b| {
+                let [joint, radius] =
+                    accessors(j, &["colliders.capsules.joint", "colliders.capsules.radiusA"])[..]
+                else {
+                    unreachable!()
+                };
+                assert!(j["accessors"][joint]["count"].as_u64().unwrap() > 0, "the cape has capsules");
+                put_f32(b, offset_of(j, radius), 1.0e3);
             }),
         ),
         (
@@ -751,6 +770,7 @@ fn every_rule_name_is_the_writers() {
         "too_many_distance_constraints",
         "too_many_bend_stencils",
         "too_many_capsules",
+        "capsule_end_sphere_inside_other",
         "too_many_cloths",
         "too_many_layers_below",
         "skinning_matrix_not_unit_scale",
@@ -795,6 +815,7 @@ fn every_rule_name_is_the_writers() {
         TooManyDistanceConstraints,
         TooManyBendStencils,
         TooManyCapsules,
+        CapsuleEndInsideOther,
         TooManyCloths,
         TooManyLayersBelow,
         SkinningMatrixNotUnitScale,

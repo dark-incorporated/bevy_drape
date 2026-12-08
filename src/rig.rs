@@ -63,8 +63,11 @@ pub struct RigArrays<T> {
     pub ceiling_particle: Vec<u32>,
     /// How far inside the layer's surface each must stay, metres, 0 or more, `L`. The stack reads it; the step does not.
     pub ceiling_standoff_m: Vec<T>,
-    /// Radius of each capsule, above 0, `C`. Its end points come with the pose.
-    pub capsule_radius_m: Vec<T>,
+    /// Radius of each capsule at its end `a`, above 0, `C`. Its end points come with the pose.
+    pub capsule_radius_a_m: Vec<T>,
+    /// Radius of each capsule at its end `b`, above 0, `C`: a tapered capsule is the hull of the two end spheres
+    /// (equal radii make a round one).
+    pub capsule_radius_b_m: Vec<T>,
     /// Radius of each sphere, above 0, `P`. Its centre comes with the pose.
     pub sphere_radius_m: Vec<T>,
 }
@@ -233,7 +236,8 @@ impl<T: Real> Rig<T> {
             backstop_offset_m: v1(&a.backstop_offset_m),
             ceiling_particle: a.ceiling_particle.clone(),
             ceiling_standoff_m: v1(&a.ceiling_standoff_m),
-            capsule_radius_m: v1(&a.capsule_radius_m),
+            capsule_radius_a_m: v1(&a.capsule_radius_a_m),
+            capsule_radius_b_m: v1(&a.capsule_radius_b_m),
             sphere_radius_m: v1(&a.sphere_radius_m),
         })
     }
@@ -262,6 +266,12 @@ fn validate<T: Real>(a: &RigArrays<T>) -> Result<(), RigError> {
         ));
     }
     same("inverse_mass", a.inverse_mass.len(), n, "the particle count (rest)")?;
+    same(
+        "capsule_radius_b_m",
+        a.capsule_radius_b_m.len(),
+        a.capsule_radius_a_m.len(),
+        "the capsule count (capsule_radius_a_m)",
+    )?;
     if a.rest.iter().flatten().any(|x| !x.is_finite()) {
         return Err(refuse(RigRule::NonFinite, "rest holds a NaN or an infinity".into()));
     }
@@ -465,8 +475,11 @@ fn validate<T: Real>(a: &RigArrays<T>) -> Result<(), RigError> {
     }
 
     // Colliders.
-    for (name, radii) in [("capsule_radius_m", &a.capsule_radius_m), ("sphere_radius_m", &a.sphere_radius_m)]
-    {
+    for (name, radii) in [
+        ("capsule_radius_a_m", &a.capsule_radius_a_m),
+        ("capsule_radius_b_m", &a.capsule_radius_b_m),
+        ("sphere_radius_m", &a.sphere_radius_m),
+    ] {
         if radii.iter().any(|x| !x.is_finite()) {
             return Err(refuse(RigRule::NonFinite, format!("{name} holds a NaN or an infinity")));
         }
