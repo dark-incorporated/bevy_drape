@@ -643,6 +643,106 @@ const CEILING_OFFSET: f32 = 0.03;
 const CEILING_STANDOFF: f32 = 0.005;
 
 #[test]
+fn a_ceiling_reads_back_as_written_and_each_ceiling_refusal_has_its_writers_name() {
+    let ceiling = with_ceiling("cape.glb", CEILING_OFFSET, CEILING_STANDOFF);
+    let file = read_bytes(&ceiling).unwrap().unwrap();
+    let (c, surface) = (&file.cloths[0], file.surface.as_ref().unwrap());
+    let free: Vec<u32> =
+        (0..c.rig.inverse_mass.len() as u32).filter(|&i| c.rig.inverse_mass[i as usize] > 0.0).collect();
+    assert_eq!(c.rig.ceiling_particle, free);
+    assert!(c.rig.ceiling_standoff_m.iter().all(|&s| s == CEILING_STANDOFF));
+    let read = c.ceiling.as_ref().expect("the ceiling was read");
+    assert_eq!(
+        (read.joints.as_slice(), read.weights.as_slice()),
+        (surface.joints.as_slice(), surface.weights.as_slice())
+    );
+    let inward: Vec<[u32; 3]> = surface.triangles.iter().map(|t| [t[0], t[2], t[1]]).collect();
+    assert_eq!(read.triangles, inward);
+    for (shell, skin) in read.position.iter().zip(&surface.position) {
+        let d = (0..3).map(|k| (shell[k] - skin[k]).powi(2)).sum::<f32>().sqrt();
+        assert!((d - CEILING_OFFSET).abs() < 1e-5, "a shell vertex {d} off the skin");
+    }
+    let pinned = c.rig.inverse_mass.iter().position(|&w| w == 0.0).unwrap() as u32;
+
+    let on = |path: &str, edit: &dyn Fn(&mut Value, &mut Vec<u8>, usize)| {
+        broken_bytes(&ceiling, 0, path, |j, b, a| edit(j, b, a))
+    };
+    let remove = |key: &'static str| {
+        move |j: &mut Value, _: &mut Vec<u8>, _: usize| {
+            let (group, field) = key.rsplit_once('.').unwrap_or(("", key));
+            let mut node = &mut cloth(j)["ceiling"];
+            for k in group.split('.').filter(|k| !k.is_empty()) {
+                node = &mut node[k];
+            }
+            node.as_object_mut().unwrap().remove(field);
+        }
+    };
+    let one_fewer = |j: &mut Value, _: &mut Vec<u8>, a: usize| {
+        j["accessors"][a]["count"] = json!(j["accessors"][a]["count"].as_u64().unwrap() - 1)
+    };
+    let too_big = {
+        let (mut j, mut b) = glb_parts(&ceiling);
+        let group = [
+            ("ceiling.surface.position", 12),
+            ("ceiling.surface.joints", 8),
+            ("ceiling.surface.weights", 16),
+        ];
+        zeros(&mut j, &mut b, &group, export::MAX_SURFACE_VERTICES + 1);
+        glb_join(&j, &b)
+    };
+    let cases: Vec<(ExportRule, Vec<u8>)> = vec![
+        (ExportRule::MissingAccessor, on("ceiling.standoff", &remove("standoff"))),
+        (ExportRule::MissingAccessor, on("ceiling.surface.triangles", &remove("surface.triangles"))),
+        (ExportRule::RowsDisagree, on("ceiling.standoff", &one_fewer)),
+        (ExportRule::RowsDisagree, on("ceiling.surface.position", &one_fewer)),
+        (ExportRule::NonFinite, on("ceiling.standoff", &|j, b, a| put_f32(b, offset_of(j, a), f32::NAN))),
+        (
+            ExportRule::NonFinite,
+            on("ceiling.surface.position", &|j, b, a| put_f32(b, offset_of(j, a) + 16, f32::NAN)),
+        ),
+        (
+            ExportRule::IndexOutsideItsArray,
+            on("ceiling.particle", &|j, b, a| put_u32(b, offset_of(j, a), 317)),
+        ),
+        (
+            ExportRule::IndexOutsideItsArray,
+            on("ceiling.surface.triangles", &|j, b, a| put_u32(b, offset_of(j, a) + 4, 99_999)),
+        ),
+        (
+            ExportRule::BackstopRowsNotPartitioned,
+            on("ceiling.particle", &|j, b, a| put_u32(b, offset_of(j, a) + 4, free[0])),
+        ),
+        (
+            ExportRule::CeilingOnPinnedParticle,
+            on("ceiling.particle", &|j, b, a| put_u32(b, offset_of(j, a), pinned)),
+        ),
+        (
+            ExportRule::NegativeStandoff,
+            on("ceiling.standoff", &|j, b, a| put_f32(b, offset_of(j, a) + 8, -0.01)),
+        ),
+        (
+            ExportRule::JointOutsideSkin,
+            on("ceiling.surface.joints", &|j, b, a| {
+                let at = offset_of(j, a);
+                b[at..at + 2].copy_from_slice(&200_u16.to_le_bytes());
+            }),
+        ),
+        (
+            ExportRule::CeilingWithoutBackstop,
+            on("ceiling.particle", &|j, _, _| {
+                cloth(j).as_object_mut().unwrap().remove("backstop");
+            }),
+        ),
+        (ExportRule::SurfaceTooBig, too_big),
+    ];
+    for (case, (rule, bytes)) in cases.into_iter().enumerate() {
+        let (got, text) = refusal(&bytes);
+        assert_eq!(got, rule, "case {case}: {text}");
+        assert!(text.contains("ceiling"), "case {case}: the refusal does not name the ceiling: {text}");
+    }
+}
+
+#[test]
 fn every_rule_name_is_the_writers() {
     // The strings of `cloth_export.py`'s `RULE_*` constants.
     let writers = [
