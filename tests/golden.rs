@@ -62,7 +62,10 @@ use sha2::{Digest, Sha256};
 
 /// The files' names and the sha256 `scripts/write_cloth_golden.py` printed for them (golem_mcp issue #327: format 3
 /// added the posed surfaces and the ceiling arrays; the first three's expected positions and planes are format 2's,
-/// bit for bit).
+/// bit for bit). The ceiling's case is a flat patch between a body plane and a V-shaped plate, not the tube in a
+/// swinging cuff that golem's own ceiling test uses: the step gains energy on short hanging tubes
+/// (`dark-incorporated/bevy_drape` issue 15, `Ladvien/golem_mcp` issue 370), a defect of its own that a golden must
+/// not pin.
 const GOLDENS: [(&str, &str); 4] = [
     ("hanging_swing", "7891e09090a10c215e865489a439172b9b466ae74bf61344fd6ecd94f1c57540"),
     ("capsule_push", "c19c1aeec8e1687c51b9b560dd81de68bee8ed5f0a94fd316af56a3bb6d77ba8"),
