@@ -276,27 +276,29 @@ cargo run --release --example parity -- glb=walk_turn.glb out=parity.json   # th
 cargo run --release --example parity -- ensemble                            # K and the seeds golem must bake
 ```
 
-Measured on bmb at 0f95fd0, with golem's `scripts/game_parity.py` fixtures. walk is the benchmark's walk, as a loop.
-walk_turn is a one-shot that turns 150 degrees in 0.57 s. The game's distance from the preview:
+Measured on bmb at f9abc2f, with golem 0.32.0's `scripts/game_parity.py` fixtures (golem pins this commit). walk is the
+benchmark's walk, as a loop. walk_turn is a one-shot that turns 150 degrees in 0.57 s. The game's distance from the
+preview:
 
 | Body, garment | Clip | Position P95 / max (mm) | Rotation P95 (rad) | Envelope share | Verdict |
 |---|---|---|---|---|---|
-| regular_female, skirt | walk | 0.0044 / 0.018 | 3.7e-5 | 0 | pass |
-| regular_female, cape | walk | 0.0122 / 0.030 | 9.6e-5 | 0 | pass |
-| regular_female, skirt | walk_turn | 0.0050 / 0.043 | 4.4e-5 | 0 | pass |
-| regular_female, cape | walk_turn | 0.183 / 10.7 | 2.7e-3 | 0.083 | refused |
-| regular_male, skirt | walk | 0.0040 / 0.013 | 3.3e-5 | 0 | pass |
-| regular_male, cape | walk | 0.0191 / 0.037 | 8.9e-5 | 0 | pass |
-| regular_male, skirt | walk_turn | 0.0044 / 0.089 | 3.5e-5 | 0 | pass |
-| regular_male, cape | walk_turn | 0.0117 / 0.051 | 8.2e-5 | 0 | pass |
-| nora, cape | walk | 0.0128 / 0.024 | 1.1e-4 | 0 | pass |
-| nora, cape | walk_turn | 0.0112 / 0.033 | 9.3e-5 | 0 | pass |
-| theo, cape | walk | 0.0069 / 0.014 | 6.2e-5 | 0 | pass |
-| theo, cape | walk_turn | 0.0091 / 0.037 | 8.6e-5 | 0 | pass |
+| regular_female, skirt | walk | 0.0072 / 0.020 | 5.8e-5 | 0 | pass |
+| regular_female, cape | walk | 0.0139 / 0.032 | 9.7e-5 | 0 | pass |
+| regular_female, skirt | walk_turn | 0.0077 / 0.035 | 6.4e-5 | 0 | pass |
+| regular_female, cape | walk_turn | 0.0110 / 0.040 | 9.0e-5 | 0 | pass |
+| regular_male, skirt | walk | 0.0067 / 0.018 | 5.4e-5 | 0 | pass |
+| regular_male, cape | walk | 0.0119 / 0.026 | 6.7e-5 | 0 | pass |
+| regular_male, skirt | walk_turn | 0.0069 / 0.031 | 5.5e-5 | 0 | pass |
+| regular_male, cape | walk_turn | 0.0132 / 0.043 | 9.3e-5 | 0 | pass |
+| nora, cape | walk | 0.0077 / 0.016 | 6.7e-5 | 0 | pass |
+| nora, cape | walk_turn | 0.0154 / 0.035 | 1.1e-4 | 0 | pass |
+| theo, cape | walk | 0.0106 / 0.021 | 1.0e-4 | 0 | pass |
+| theo, cape | walk_turn | 0.0158 / 0.098 | 1.2e-4 | 0 | pass |
 
-The refused cape's corner bone snaps in the turn: in the game at frame 288 (10.7 mm from the preview), and in the
-ensemble at frames 290-294 (14-32 mm, by seed). It is the same snap, a few frames apart, so the preview does not pin
-its timing down.
+Every garment-clip is asserted; none is refused. At 0f95fd0, with golem's fixtures of that day, the regular_female cape
+on walk_turn was refused: its corner bone snapped in the turn, in the game at frame 288 (10.7 mm from the preview) and
+in the ensemble at frames 290-294 (14-32 mm, by seed), so the preview did not pin the snap's timing down. At f9abc2f it
+no longer snaps (envelope share 0, max 0.040 mm). golem's release check now expects no refused garment-clip.
 
 ## Cost
 
