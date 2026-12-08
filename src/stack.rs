@@ -9,7 +9,7 @@
 //! `golem_blender.dressing.xpbd.stack.ClothStack`, without the batch axis.
 
 use crate::export::{FileCloth, SkinSurface};
-use crate::kernel::{ClothInput, Kernel, KernelError, SimRead, SkinRows, SurfaceInput};
+use crate::kernel::{CeilingInput, ClothInput, Kernel, KernelError, SimRead, SkinRows, SurfaceInput};
 use crate::skin::{self, SkinError, Skinning};
 use core::fmt;
 
@@ -65,7 +65,9 @@ pub struct ClothStack {
     surface: Option<SkinSurface>,
 }
 
-fn input(cloth: FileCloth) -> ClothInput<f32, FileCloth> {
+/// The cloth for the kernel. A ceiling picks with the skin surface's band and area (`pick`): the reader refuses a
+/// ceiling in a file with no skin surface.
+fn input(cloth: FileCloth, pick: Option<(f32, f32)>) -> ClothInput<f32, FileCloth> {
     ClothInput {
         name: cloth.name.clone(),
         rig: cloth.rig.clone(),
@@ -86,6 +88,12 @@ fn input(cloth: FileCloth) -> ClothInput<f32, FileCloth> {
                 standoff: r.standoff,
             })
             .collect(),
+        ceiling: cloth.ceiling.as_ref().zip(pick).map(|(c, (pick_band, normal_area_min))| CeilingInput {
+            triangles: c.triangles.clone(),
+            rest: c.position.clone(),
+            pick_band,
+            normal_area_min,
+        }),
         cloth,
     }
 }
@@ -100,7 +108,8 @@ impl ClothStack {
             pick_band: s.pick_band,
             normal_area_min: s.normal_area_min,
         });
-        let kernel = Kernel::new(cloths.into_iter().map(input).collect(), input_surface)?;
+        let pick = surface.as_ref().map(|s| (s.pick_band, s.normal_area_min));
+        let kernel = Kernel::new(cloths.into_iter().map(|c| input(c, pick)).collect(), input_surface)?;
         let surface = surface.filter(|_| kernel.reader().is_some());
         Ok(Self { kernel, surface })
     }
@@ -140,13 +149,16 @@ impl ClothStack {
             layer.state.x = skin::skin_particles(&layer.cloth, source, m);
             layer.state.v.iter_mut().for_each(|v| *v = [0.0; 3]);
             skin::pose_layer(&layer.cloth, rest, m, &mut layer.prev)?;
-        }
-        if let (Some(reader), Some(surface)) = (self.kernel.reader(), &self.surface) {
-            if let Some(out) = self.kernel.prev_surface_mut() {
-                skin::pose_surface(surface, mats[reader], out)?;
+            if let Some((cloth, out)) = layer.prev_ceiling_mut() {
+                skin::pose_ceiling(cloth, m, out)?;
             }
-            self.kernel.refit_prev()?;
         }
+        if let (Some(reader), Some(surface)) = (self.kernel.reader(), &self.surface)
+            && let Some(out) = self.kernel.prev_surface_mut()
+        {
+            skin::pose_surface(surface, mats[reader], out)?;
+        }
+        self.kernel.refit_prev()?;
         Ok(())
     }
 
@@ -156,15 +168,18 @@ impl ClothStack {
     /// particles at its start.
     pub fn step(&mut self, mats: &[&[Skinning]], joints: &[usize], count: usize) -> Result<(), ClothError> {
         self.check_joints(mats, joints)?;
-        if let (Some(reader), Some(surface)) = (self.kernel.reader(), &self.surface) {
-            if let Some(out) = self.kernel.next_surface_mut() {
-                skin::pose_surface(surface, mats[reader], out)?;
-            }
-            self.kernel.refit_next()?;
+        if let (Some(reader), Some(surface)) = (self.kernel.reader(), &self.surface)
+            && let Some(out) = self.kernel.next_surface_mut()
+        {
+            skin::pose_surface(surface, mats[reader], out)?;
         }
         for (layer, m) in self.kernel.layers_mut().iter_mut().zip(mats) {
             skin::pose_layer(&layer.cloth, &layer.cloth.rig.rest, m, &mut layer.next)?;
+            if let Some((cloth, out)) = layer.next_ceiling_mut() {
+                skin::pose_ceiling(cloth, m, out)?;
+            }
         }
+        self.kernel.refit_next()?;
         self.kernel.step(count)?;
         self.kernel.advance();
         Ok(())

@@ -211,6 +211,8 @@ fn build(columns: usize, rows: usize, scenario: Scenario) -> Case {
         max_distance_m: vec![MAX_DISTANCE_M; free.len()],
         backstop_particle: free.clone(),
         backstop_offset_m: vec![0.0; free.len()],
+        ceiling_particle: vec![],
+        ceiling_standoff_m: vec![],
         capsule_radius_m: vec![CAPSULE_RADIUS_M; capsules],
         sphere_radius_m: vec![],
     };
@@ -229,6 +231,8 @@ fn build(columns: usize, rows: usize, scenario: Scenario) -> Case {
         capsule_a,
         capsule_b,
         sphere_centre: vec![],
+        ceiling_position: vec![],
+        ceiling_normal: vec![],
     };
     let poses = (0..=SWAY_FRAMES)
         .map(|f| {

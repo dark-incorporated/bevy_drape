@@ -24,12 +24,13 @@ use std::collections::HashMap;
 /// The extension's name.
 pub const EXTENSION: &str = "DARKINC_xpbd_cloth";
 /// The only `specVersion` this reads.
-pub const SPEC_VERSION: &str = "4.1";
+pub const SPEC_VERSION: &str = "4.3";
 /// The versions an earlier golem wrote, refused as [`ExportRule::SpecVersionSuperseded`]: `dress_character` writes the
-/// file again in [`SPEC_VERSION`]. 4.0 put a skin row's plane at the mean of its candidates' planes, ignoring the
+/// file again in [`SPEC_VERSION`]. 4.1 had no ceiling, so a cloth under a later skinned layer (a dress under a belt)
+/// crossed it (`Ladvien/golem_mcp` issue 327); 4.0 put a skin row's plane at the mean of its candidates' planes, ignoring the
 /// groove they make (`Ladvien/golem_mcp` issue 321: in an armpit the plane stood up to 2.8 standoffs off the skin), 3.0
 /// had no garment bones, 2.0 gave each skin row one triangle fixed at the draft, 1.0 a blended normal per row.
-pub const SUPERSEDED_SPEC_VERSIONS: [&str; 4] = ["1.0", "2.0", "3.0", "4.0"];
+pub const SUPERSEDED_SPEC_VERSIONS: [&str; 5] = ["1.0", "2.0", "3.0", "4.0", "4.1"];
 /// Substeps a second the file's step runs at: 8 substeps of 1/480 s a 60 Hz frame.
 pub const SUBSTEP_HZ: u64 = 480;
 /// Substeps in a frame the file names.
@@ -123,8 +124,12 @@ pub enum ExportRule {
     ClothNamesNoSkin,
     /// An extension in `extensionsRequired`.
     ExtensionRequiredNotUsed,
-    /// Backstop skin rows with no skin surface in the file.
+    /// Backstop skin rows, or a ceiling, with no skin surface in the file.
     SurfaceMissing,
+    /// A ceiling row on a pinned particle (spec 4.3).
+    CeilingOnPinnedParticle,
+    /// Ceiling rows on a cloth with no backstop (spec 4.3).
+    CeilingWithoutBackstop,
     /// A cloth that reads the skin surface and is on another skin than it.
     SurfaceSkinDiffers,
     /// A skin surface that no cloth reads.
@@ -189,6 +194,8 @@ impl ExportRule {
             Self::ClothNamesNoSkin => "cloth_names_no_skin",
             Self::ExtensionRequiredNotUsed => "extension_required_not_used",
             Self::SurfaceMissing => "backstop_surface_missing",
+            Self::CeilingOnPinnedParticle => "ceiling_on_pinned_particle",
+            Self::CeilingWithoutBackstop => "ceiling_without_backstop",
             Self::SurfaceSkinDiffers => "surface_skin_differs",
             Self::SurfaceNotReadByAnyCloth => "surface_not_read_by_any_cloth",
             Self::SurfaceTooBig => "surface_too_big",
@@ -325,6 +332,20 @@ pub struct Binding {
     pub offset: Vec<f32>,
 }
 
+/// The surface a cloth's ceiling rows read (spec 4.3): the skinned layers worn over the cloth within reach, wound
+/// inward, carried by the cloth's skin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CeilingSurface {
+    /// The vertices at rest, `V`.
+    pub position: Vec<[f32; 3]>,
+    /// The skin joints that carry each, `V`.
+    pub joints: Vec<[u16; 4]>,
+    /// Their weights, `V`.
+    pub weights: Vec<[f32; 4]>,
+    /// The triangles over the vertices, wound inward.
+    pub triangles: Vec<[u32; 3]>,
+}
+
 /// One cloth as the file holds it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileCloth {
@@ -355,6 +376,8 @@ pub struct FileCloth {
     pub capsules: Vec<CapsuleSkin>,
     /// The spheres, their joints and centres.
     pub spheres: Vec<SphereSkin>,
+    /// The surface the ceiling rows (`rig.ceiling_particle`) read, if the cloth has any.
+    pub ceiling: Option<CeilingSurface>,
     /// The binding of the garment mesh's vertices: where the reference solver puts each one (a game draws the mesh
     /// through its skin, which the garment bones carry).
     pub binding: Binding,
@@ -828,6 +851,7 @@ fn read_cloth(
     json: &gltf::json::Value,
     position: usize,
     solver: Solver,
+    file_has_surface: bool,
     skin_joints: &dyn Fn(usize) -> Option<usize>,
 ) -> Result<(FileCloth, usize, usize), ExportError> {
     let name = json.get("name").and_then(|v| v.as_str()).unwrap_or("(unnamed)");
@@ -998,6 +1022,41 @@ fn read_cloth(
         spheres = (0..joint.len()).map(|i| SphereSkin { joint: joint[i], centre: centre[i] }).collect();
     }
 
+    let (mut ceiling_particle, mut ceiling_standoff_m, mut ceiling) = (Vec::new(), Vec::new(), None);
+    if group_present(
+        &reader,
+        &[
+            "ceiling.particle",
+            "ceiling.standoff",
+            "ceiling.surface.position",
+            "ceiling.surface.joints",
+            "ceiling.surface.weights",
+            "ceiling.surface.triangles",
+        ],
+    )? {
+        ceiling_particle = reader.scalars::<u32>("ceiling.particle")?;
+        ceiling_standoff_m = reader.scalars::<f32>("ceiling.standoff")?;
+        let surface = CeilingSurface {
+            position: reader.rows("ceiling.surface.position")?,
+            joints: reader.rows("ceiling.surface.joints")?,
+            weights: reader.rows("ceiling.surface.weights")?,
+            triangles: reader.rows("ceiling.surface.triangles")?,
+        };
+        disagree(
+            name,
+            &[("ceiling.particle", ceiling_particle.len()), ("ceiling.standoff", ceiling_standoff_m.len())],
+        )?;
+        disagree(
+            name,
+            &[
+                ("ceiling.surface.position", surface.position.len()),
+                ("ceiling.surface.joints", surface.joints.len()),
+                ("ceiling.surface.weights", surface.weights.len()),
+            ],
+        )?;
+        ceiling = Some(surface);
+    }
+
     // The checks of the writer's `check_cloths`, in its order.
     if let Some(count) = json.get("particles").and_then(|p| p.get("count")).and_then(|c| c.as_u64())
         && count as usize != rest.len()
@@ -1025,6 +1084,7 @@ fn read_cloth(
         ("backstop.offset", backstop_offset_m.clone()),
         ("colliders.capsules.radius", capsule_radius_m.clone()),
         ("colliders.spheres.radius", sphere_radius_m.clone()),
+        ("ceiling.standoff", ceiling_standoff_m.clone()),
     ] {
         finite(name, field, values)?;
     }
@@ -1042,6 +1102,10 @@ fn read_cloth(
     }
     for s in &spheres {
         finite(name, "colliders.spheres.centre", s.centre)?;
+    }
+    if let Some(c) = &ceiling {
+        finite(name, "ceiling.surface.position", flat3(&c.position))?;
+        finite(name, "ceiling.surface.weights", flat4(&c.weights))?;
     }
     disagree(
         name,
@@ -1157,6 +1221,9 @@ fn read_cloth(
     joints_in(name, "particles.pinJoints", skin, pin_joints.iter().flatten().copied(), joints)?;
     joints_in(name, "colliders.capsules.joint", skin, capsules.iter().map(|c| c.joint), joints)?;
     joints_in(name, "colliders.spheres.joint", skin, spheres.iter().map(|s| s.joint), joints)?;
+    if let Some(c) = &ceiling {
+        joints_in(name, "ceiling.surface.joints", skin, c.joints.iter().flatten().copied(), joints)?;
+    }
     index_in(name, "constraints.distance.pairs", distance_pairs.iter().flatten().copied(), n, false)?;
     index_in(name, "constraints.bend.ids", bend_ids.iter().flatten().copied(), n, false)?;
     index_in(name, "constraints.tether.particle", tether_particle.iter().copied(), n, false)?;
@@ -1241,6 +1308,17 @@ fn read_cloth(
             ));
         }
     }
+    if let Some(c) = &ceiling {
+        check_ceiling(
+            name,
+            c,
+            &ceiling_particle,
+            &ceiling_standoff_m,
+            &inverse_mass,
+            rows,
+            file_has_surface,
+        )?;
+    }
     if !sim_rows.is_empty() {
         if let Some(inner) = sim_rows.iter().map(|r| r.cloth).filter(|&c| c as usize >= position).max() {
             return Err(refuse(
@@ -1283,6 +1361,8 @@ fn read_cloth(
         max_distance_m,
         backstop_particle,
         backstop_offset_m,
+        ceiling_particle,
+        ceiling_standoff_m,
         capsule_radius_m,
         sphere_radius_m,
     };
@@ -1300,10 +1380,78 @@ fn read_cloth(
         sim_rows,
         capsules,
         spheres,
+        ceiling,
         binding,
         bones,
     };
     Ok((cloth, n, joints))
+}
+
+/// The writer's `_check_ceiling`, in its order: the rows on free particles with a backstop row, each once, their
+/// standoffs 0 or more, the surface of a size a loader holds and its triangles over its vertices, and the file's skin
+/// surface there to say how wide a pick's band is.
+fn check_ceiling(
+    name: &str,
+    surface: &CeilingSurface,
+    particle: &[u32],
+    standoff: &[f32],
+    inverse_mass: &[f32],
+    backstop_rows: usize,
+    file_has_surface: bool,
+) -> Result<(), ExportError> {
+    index_in(name, "ceiling.particle", particle.iter().copied(), inverse_mass.len(), false)?;
+    let mut sorted = particle.to_vec();
+    sorted.sort_unstable();
+    if sorted.windows(2).any(|w| w[0] == w[1]) {
+        return Err(refuse(
+            name,
+            ExportRule::BackstopRowsNotPartitioned,
+            "ceiling.particle names a particle twice",
+        ));
+    }
+    if particle.iter().any(|&i| inverse_mass[i as usize] <= 0.0) {
+        return Err(refuse(
+            name,
+            ExportRule::CeilingOnPinnedParticle,
+            "ceiling.particle names a pinned particle",
+        ));
+    }
+    if backstop_rows == 0 {
+        return Err(refuse(
+            name,
+            ExportRule::CeilingWithoutBackstop,
+            "a ceiling pinches against the backstop, and this cloth has none",
+        ));
+    }
+    if standoff.iter().any(|&s| s < 0.0) {
+        return Err(refuse(name, ExportRule::NegativeStandoff, "ceiling.standoff holds a negative length"));
+    }
+    let (vertices, triangles) = (surface.position.len(), surface.triangles.len());
+    if vertices > MAX_SURFACE_VERTICES || triangles > MAX_SURFACE_TRIANGLES {
+        return Err(refuse(
+            name,
+            ExportRule::SurfaceTooBig,
+            format!(
+                "the ceiling's surface has {vertices} vertices and {triangles} triangles, \
+                 at most {MAX_SURFACE_VERTICES} and {MAX_SURFACE_TRIANGLES}"
+            ),
+        ));
+    }
+    index_in(
+        name,
+        "ceiling.surface.triangles",
+        surface.triangles.iter().flatten().copied(),
+        vertices,
+        false,
+    )?;
+    if !file_has_surface {
+        return Err(refuse(
+            name,
+            ExportRule::SurfaceMissing,
+            "the ceiling's rows pick with the skin surface's pickBand and vertexNormalAreaMin, and the file holds none",
+        ));
+    }
+    Ok(())
 }
 
 /// The file's skin surface: its arrays agree, are finite, in range and of a size a loader holds.
@@ -1459,7 +1607,7 @@ pub fn read(gltf: &gltf::Gltf) -> Result<Option<ClothFile>, ExportError> {
     let mut cloths = Vec::with_capacity(entries.len());
     let mut particles = 0;
     for (position, entry) in entries.iter().enumerate() {
-        let (cloth, n, _) = read_cloth(gltf, entry, position, solver, &skin_joint_counts)?;
+        let (cloth, n, _) = read_cloth(gltf, entry, position, solver, surface.is_some(), &skin_joint_counts)?;
         particles += n;
         cloths.push(cloth);
     }

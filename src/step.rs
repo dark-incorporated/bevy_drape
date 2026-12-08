@@ -28,12 +28,14 @@
 //! 4. **tethers**: a particle farther than its length from its anchor goes to the sphere round the anchor;
 //! 5. **max distance**: the same, round the skinned position;
 //! 6. **backstop**: a particle behind the offset plane is pushed to it along the normal;
+//!    6b. **ceiling**: a particle outside its ceiling's plane (a skinned layer worn over the cloth) goes back onto it;
 //! 7. **capsules**, then **spheres**, in listed order: a free particle inside one is pushed out to its surface;
 //! 8. **velocity**: `v = ((p - x) / dt) (1 - damping dt)`, and `x = p`.
 //!
 //! The tethers come after the distance and bend constraints and before the colliders, which must win: a
 //! particle inside the body is worse than one past its tether (the reference's revision log has the
-//! measurement).
+//! measurement). The ceiling comes after the backstop: where the two planes cross (they do not once the stack has
+//! shared the room between them, [`crate::kernel`]) the layer worn over the cloth wins.
 
 use crate::pose::{Pose, PoseError};
 use crate::real::Real;
@@ -72,6 +74,8 @@ pub struct FrameReport {
     pub max_distance_pulls: u32,
     /// Backstop pushes.
     pub backstop_pushes: u32,
+    /// Ceiling pushes.
+    pub ceiling_pushes: u32,
 }
 
 /// A frame the step cannot run.
@@ -227,6 +231,7 @@ impl<T: Real> ClothSim<T> {
         self.report.tether_pulls = 0;
         self.report.max_distance_pulls = 0;
         self.report.backstop_pushes = 0;
+        self.report.ceiling_pushes = 0;
         for s in 0..count {
             let t = T::from_f64((s + 1) as f64 / count as f64);
             Pose::lerp_into(first, last, t, &mut self.pose);
@@ -326,6 +331,23 @@ impl<T: Real> ClothSim<T> {
             let push = if inside { (-penetration) / dot(n, n) } else { T::ZERO };
             if inside {
                 report.backstop_pushes += 1;
+            }
+            for k in 0..3 {
+                p[i][k] = q[k] + n[k] * push;
+            }
+        }
+
+        // 6b. Ceiling: the backstop with no offset, on the other side. The normal points into the layer's inside, so a
+        // particle outside the layer (`depth < 0`) goes back onto the plane.
+        for (row, &i) in a.ceiling_particle.iter().enumerate() {
+            let i = i as usize;
+            let (s, n) = (pose.ceiling_position[row], pose.ceiling_normal[row]);
+            let q = p[i];
+            let depth = dot(n, sub(q, s));
+            let outside = depth < T::ZERO;
+            let push = if outside { (-depth) / dot(n, n) } else { T::ZERO };
+            if outside {
+                report.ceiling_pushes += 1;
             }
             for k in 0..3 {
                 p[i][k] = q[k] + n[k] * push;
