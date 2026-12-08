@@ -13,8 +13,8 @@ Most of each file is the skin surface (the body, and the skinned layers below a 
 
 ## Provenance
 
-- **Writer:** `Ladvien/golem_mcp` branch `feat/outer-ceiling` (`7c71c73a`, issue #327) merged with `fix/hand-collider-241`
-  (`c85ac736`, issue #241) and that branch's spec 4.2 export (`radiusA`, `radiusB`), at spec 4.3: the ceiling
+- **Writer:** `Ladvien/golem_mcp` at `bdda80ff` (branch `feat/outer-ceiling`, issue #327, which merges
+  `fix/hand-collider-241` at `ca2dd872`, issue #241, and its spec 4.2 export: `radiusA`, `radiusB`), at spec 4.3: the ceiling
   (`ceiling.*`: the free particles a later skinned layer covers, and that layer's surface wound inward) over 4.2's
   tapered capsules (each hand fitted as four, three from wrist spheres to fingertip spheres across the hand and the
   thumb, so every cloth holds 30 capsules). None of these outfits has a skinned layer over its cloth, so none carries a
@@ -23,8 +23,8 @@ Most of each file is the skin surface (the body, and the skinned layers below a 
   differ from it (golem's later main). No outfit golem ships gives `regular_male` a ceiling row (a belt over a dress,
   the townsfolk's dress, belt and scarf, the traveller with gloves, a skirt or a dress with boots, a cape with a scarf
   were drafted at `df9f1adb`: none has one), so the tests that need a ceiling add one to `cape.glb` in memory
-  (`tests/common/mod.rs`, `with_ceiling`). The cloth step was solved through `golem_drape` built against this crate's
-  `feat/ceiling` branch merged with main (#17). Spec 4.1 (issue #321) stands a skin row's plane the standoff off a
+  (`tests/common/mod.rs`, `with_ceiling`). The cloth step was solved through `golem_drape` at that commit's pin of this
+  crate (`337d027`, `feat/ceiling` with #17 merged). Spec 4.1 (issue #321) stands a skin row's plane the standoff off a
   groove's walls, a wall's share of the offset fading from 75 to 90 degrees off the row's normal. Spec 4.0 (`ac3d4ae`,
   issue #275) added the garment bones (`bones`: each bone's node, its particle, and a stencil of up to 24 particles
   with their offsets at the draft), and every simulated garment's mesh is skinned to one cloth skin: the body's 22
