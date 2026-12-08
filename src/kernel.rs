@@ -303,6 +303,11 @@ impl<T: Real, C> Layer<T, C> {
     pub fn prev_ceiling(&self) -> Option<&[[T; 3]]> {
         self.ceiling.as_ref().map(|c| c.surface.prev.vertices.as_slice())
     }
+
+    /// The ceiling surface's vertices at the end of the next window.
+    pub fn next_ceiling(&self) -> Option<&[[T; 3]]> {
+        self.ceiling.as_ref().map(|c| c.surface.next.vertices.as_slice())
+    }
 }
 
 /// A surface rows pick on (the skin surface, or a cloth's ceiling), posed at the two ends of a window.
