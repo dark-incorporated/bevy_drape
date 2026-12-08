@@ -27,7 +27,7 @@
 //!
 //! * the first [`EARLY_FRAMES`] frames (the first 10, before branches can have diverged much), and
 //! * the last [`SETTLED_FRAMES`] frames, where the cloth is at rest: in the files' last frame the fastest particle
-//!   moves 2.2e-5 m, 4.8e-6 m and 9.8e-6 m (measured in PR A).
+//!   moves 2.2e-5 m, 4.5e-6 m and 9.8e-6 m (measured in PR A; capsule_push's taper in golem_mcp issue 241).
 //!
 //! *`F32_SETTLED_TOL_M` = 1e-4 m.* A step does about 60 floating point operations a particle on values up to
 //! 0.6 m. A binary32 value rounds with a relative error of at most 2^-24 = 6e-8, so one operation errs by
@@ -54,9 +54,9 @@ use sha2::{Digest, Sha256};
 
 /// The files' names and the sha256 `scripts/write_cloth_golden.py` printed for them (golem_mcp issue #145).
 const GOLDENS: [(&str, &str); 3] = [
-    ("hanging_swing", "55f5d8ca71fcbdc66b64b72c57dba5ee2aef26ca0b25c3722c69bc17a9985bf7"),
-    ("capsule_push", "778b34b12b7951f5a31b9c950c5b7c8144ac83f350ec8549ca40e2d582c349c2"),
-    ("tether_max_distance_backstop", "be3c3b9e7fa2044af1ad0978a15c0e005940ad85c8bfb61c6fbebf55a59a7569"),
+    ("hanging_swing", "c16e6de992bc5828abf91b6b45f5be6ef8fccb64403f8d650806d94cddd7daa6"),
+    ("capsule_push", "03f232398600db6c71995863e5a9603d4e6bb3315e9732344ae84920402d6679"),
+    ("tether_max_distance_backstop", "0f6ba1c80c8d22231f2c6f0d8e5d8631ad6185e9bef11572951279f7695eb030"),
 ];
 
 /// The most a particle's position may differ from the reference in the last [`SETTLED_FRAMES`] frames, in metres.
@@ -126,7 +126,7 @@ struct Golden {
 fn load(name: &str) -> Golden {
     let text = std::fs::read_to_string(path(name)).unwrap();
     let doc: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(doc["format"], "cloth-golden-2");
+    assert_eq!(doc["format"], "cloth-golden-3");
     assert_eq!(doc["case"], name);
     let constants = &doc["constants"];
     assert_eq!(constants["substeps_per_frame"].as_u64(), Some(SUBSTEPS_PER_FRAME as u64));
@@ -156,7 +156,8 @@ fn load(name: &str) -> Golden {
         max_distance_m: vector(&r["max_distance_m"]),
         backstop_particle: ints(&r["backstop_particle"]),
         backstop_offset_m: vector(&r["backstop_offset_m"]),
-        capsule_radius_m: vector(&r["capsule_radius_m"]),
+        capsule_radius_a_m: vector(&r["capsule_radius_a_m"]),
+        capsule_radius_b_m: vector(&r["capsule_radius_b_m"]),
         sphere_radius_m: vector(&r["sphere_radius_m"]),
     })
     .unwrap();
@@ -177,8 +178,8 @@ fn load(name: &str) -> Golden {
             per_frame("backstop_normal", a.backstop_particle.len()),
         );
         let (ca, cb, sc) = (
-            per_frame("capsule_a", a.capsule_radius_m.len()),
-            per_frame("capsule_b", a.capsule_radius_m.len()),
+            per_frame("capsule_a", a.capsule_radius_a_m.len()),
+            per_frame("capsule_b", a.capsule_radius_a_m.len()),
             per_frame("sphere_centre", a.sphere_radius_m.len()),
         );
         let poses = (0..target.len())
@@ -224,7 +225,7 @@ fn the_golden_files_are_the_bytes_the_reference_wrote() {
         let hex: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex, sha256,
-            "tests/golden/{name}.json is not the file Ladvien/golem_mcp wrote (dc2b703; tether_max_distance_backstop: a9782a1, spec 4.1)"
+            "tests/golden/{name}.json is not the file Ladvien/golem_mcp wrote (spec 4.2, cloth-golden-3: issue 241's branch fix/hand-collider-241)"
         );
     }
 }
@@ -338,7 +339,7 @@ fn every_golden_exercises_the_features_it_claims() {
         let mut sim = ClothSim::new(g.rig.clone());
         let mut state = g.initial.clone();
         let mut total = FrameReport {
-            capsule_pushes: vec![0; g.rig.arrays().capsule_radius_m.len()],
+            capsule_pushes: vec![0; g.rig.arrays().capsule_radius_a_m.len()],
             sphere_pushes: vec![0; g.rig.arrays().sphere_radius_m.len()],
             ..FrameReport::default()
         };

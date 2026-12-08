@@ -42,7 +42,8 @@
 //!     max_distance_m: vec![],
 //!     backstop_particle: vec![],
 //!     backstop_offset_m: vec![],
-//!     capsule_radius_m: vec![],
+//!     capsule_radius_a_m: vec![],
+//!     capsule_radius_b_m: vec![],
 //!     sphere_radius_m: vec![],
 //! })?;
 //! let mut pose = Pose::zeros(&rig);

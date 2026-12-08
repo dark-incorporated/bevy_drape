@@ -37,7 +37,8 @@ fn rig<T: Real>(name: &str, y: f64) -> RigArrays<T> {
         max_distance_m: vec![],
         backstop_particle: vec![1, 2, 3],
         backstop_offset_m: vec![v(0.0); 3],
-        capsule_radius_m: vec![],
+        capsule_radius_a_m: vec![],
+        capsule_radius_b_m: vec![],
         sphere_radius_m: vec![],
     }
 }

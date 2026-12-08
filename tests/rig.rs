@@ -29,15 +29,17 @@ fn valid() -> RigArrays<f64> {
         max_distance_m: vec![],
         backstop_particle: vec![],
         backstop_offset_m: vec![],
-        capsule_radius_m: vec![0.05],
+        capsule_radius_a_m: vec![0.05],
+        capsule_radius_b_m: vec![0.03],
         sphere_radius_m: vec![0.05],
     }
 }
 
 type Break = fn(&mut RigArrays<f64>);
 
-const CASES: [(RigRule, Break); 23] = [
+const CASES: [(RigRule, Break); 25] = [
     (RigRule::WrongShape, |a| a.inverse_mass.pop().map(drop).unwrap()),
+    (RigRule::WrongShape, |a| a.capsule_radius_b_m.push(0.03)),
     (RigRule::NonFinite, |a| a.rest[1][2] = f64::NAN),
     (RigRule::NegativeInverseMass, |a| a.inverse_mass[2] = -1.0),
     (RigRule::NoPin, |a| a.inverse_mass[0] = 1.0),
@@ -75,6 +77,7 @@ const CASES: [(RigRule, Break); 23] = [
         a.backstop_offset_m = vec![0.0, -0.01, 0.0];
     }),
     (RigRule::NonPositiveColliderRadius, |a| a.sphere_radius_m[0] = 0.0),
+    (RigRule::NonPositiveColliderRadius, |a| a.capsule_radius_b_m[0] = 0.0),
     (RigRule::DampingOutOfRange, |a| a.damping_per_s = 480.0),
 ];
 

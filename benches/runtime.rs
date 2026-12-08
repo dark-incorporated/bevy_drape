@@ -218,7 +218,7 @@ fn main() {
         let bones: usize = cloths.iter().map(|c| c.bones.len()).sum();
         let skin_rows: usize = cloths.iter().map(|c| c.backstop.as_ref().map_or(0, |b| b.rows.len())).sum();
         let free = |c: &export::FileCloth| c.rig.inverse_mass.iter().filter(|&&w| w > 0.0).count();
-        let pairs: usize = cloths.iter().map(|c| c.rig.capsule_radius_m.len() * free(c)).sum();
+        let pairs: usize = cloths.iter().map(|c| c.rig.capsule_radius_a_m.len() * free(c)).sum();
         let (vertices, triangles) =
             surface.as_ref().map_or((0, 0), |s| (s.position.len(), s.triangles.len()));
         let ((median, p95), (fit_median, fit_p95)) = stack_ms(cloths.to_vec(), surface.clone());
