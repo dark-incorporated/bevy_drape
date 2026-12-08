@@ -11,6 +11,14 @@
 //!   either 0.5 m behind it (`apart`: every particle is tested, none is pushed) or 3 cm behind it (`touching`: the
 //!   cloth lies on them and is pushed out at every substep).
 //!
+//! A second table times the stack's step ([`Kernel`], what golem's evaluator runs for a lane-frame in `f64`) on the
+//! same patch with no colliders: every backstop row a skin row, picked on a flat skin surface 3 cm behind the cloth,
+//! and then the same with a ceiling (spec 4.3) on every free particle, picked on a flat layer 3 cm in front of it,
+//! wound inward. Each surface is a grid of 1 cm cells reaching 10 cm past the patch; each frame writes and refits both
+//! as a caller that poses them does. A ceiling row adds a pick on the ceiling and, at each end of the window, three
+//! blended planes (the backstop's and its own at standoff 0 for the pinch rule, and its own at its share of the
+//! standoff), so the difference of the two rows is what a ceiling costs.
+//!
 //! The lattice is built here, not read from the Python reference (its builder is the reference's job), so the
 //! constraint counts are checked against the plan's: 14 x 14 has 533 distance rows and 481 stencils.
 //!
@@ -19,7 +27,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use bevy_drape::{ClothSim, Pose, Rig, RigArrays, State};
+use bevy_drape::kernel::{CeilingInput, ClothInput, Kernel, SkinRows, SurfaceInput};
+use bevy_drape::{ClothSim, Pose, Real, Rig, RigArrays, State};
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::time::Instant;
@@ -52,6 +61,18 @@ const REPEATS: usize = 9;
 const SWAY_FRAMES: usize = 60;
 /// The pins' sway amplitude, metres.
 const SWAY_M: f64 = 0.05;
+/// The skin surface's and the ceiling's grid cell, metres: the order of a body mesh's edges near a cloth.
+const SURFACE_CELL_M: f64 = 0.01;
+/// How far each surface reaches past the patch on every side, metres.
+const SURFACE_MARGIN_M: f64 = 0.10;
+/// How far the skin surface lies behind the cloth and the ceiling in front of it, metres.
+const SURFACE_GAP_M: f64 = 0.03;
+/// Every skin row's and ceiling row's standoff, metres (golem's `GROOVE_STANDOFF_M`: 10 mm each).
+const STANDOFF_M: f64 = 0.01;
+/// The pick band, metres (golem's `PICK_BAND_M`).
+const PICK_BAND_M: f64 = 1e-3;
+/// The shortest sum of area-weighted normals that is a vertex normal, m^2 (golem's `VERTEX_NORMAL_MIN_M2`).
+const VERTEX_NORMAL_MIN_M2: f64 = 1e-14;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
@@ -211,6 +232,8 @@ fn build(columns: usize, rows: usize, scenario: Scenario) -> Case {
         max_distance_m: vec![MAX_DISTANCE_M; free.len()],
         backstop_particle: free.clone(),
         backstop_offset_m: vec![0.0; free.len()],
+        ceiling_particle: vec![],
+        ceiling_standoff_m: vec![],
         capsule_radius_a_m: vec![CAPSULE_RADIUS_M; capsules],
         capsule_radius_b_m: vec![CAPSULE_RADIUS_M; capsules],
         sphere_radius_m: vec![],
@@ -230,6 +253,8 @@ fn build(columns: usize, rows: usize, scenario: Scenario) -> Case {
         capsule_a,
         capsule_b,
         sphere_centre: vec![],
+        ceiling_position: vec![],
+        ceiling_normal: vec![],
     };
     let poses = (0..=SWAY_FRAMES)
         .map(|f| {
@@ -266,6 +291,131 @@ fn time<T: bevy_drape::Real>(rig: Rig<T>, poses: &[Pose<T>]) -> (f64, f64) {
     (runs[0], runs[REPEATS / 2])
 }
 
+/// A flat grid of [`SURFACE_CELL_M`] cells in the plane `y`, over `x` in `xs` and `z` in `zs`; its triangles' normals
+/// point `+y` (`toward_plus_y`) or `-y`.
+fn grid(y: f64, xs: (f64, f64), zs: (f64, f64), toward_plus_y: bool) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let ((x0, x1), (z0, z1)) = (xs, zs);
+    let (nx, nz) = (((x1 - x0) / SURFACE_CELL_M).ceil() as u32, ((z1 - z0) / SURFACE_CELL_M).ceil() as u32);
+    let vertices = (0..=nz)
+        .flat_map(|j| {
+            (0..=nx).map(move |i| {
+                let (x, z) = (x0 + f64::from(i) * SURFACE_CELL_M, z1 - f64::from(j) * SURFACE_CELL_M);
+                [x as f32, y as f32, z as f32]
+            })
+        })
+        .collect();
+    let at = |i: u32, j: u32| j * (nx + 1) + i;
+    let mut triangles = Vec::new();
+    for j in 0..nz {
+        for i in 0..nx {
+            // `(a, b, c)`, `b` along +x from `a` and `c` along -z, faces +y.
+            let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1));
+            if toward_plus_y {
+                triangles.extend([[a, b, c], [b, d, c]]);
+            } else {
+                triangles.extend([[a, c, b], [b, c, d]]);
+            }
+        }
+    }
+    (vertices, triangles)
+}
+
+/// A stack of one cloth: [`build`]'s free patch, every backstop row a skin row on a skin surface behind it, with a
+/// ceiling on every free particle in front of it if `ceiling`. Also its poses, and the two surfaces' vertices.
+type Stack<T> = (Kernel<T, ()>, Vec<Pose<T>>, Vec<[f32; 3]>, Option<Vec<[f32; 3]>>);
+
+fn stack<T: Real>(columns: usize, rows: usize, ceiling: bool) -> Stack<T> {
+    let case = build(columns, rows, Scenario::Free);
+    let mut arrays = case.arrays;
+    let free = arrays.backstop_particle.clone();
+    if ceiling {
+        arrays.ceiling_particle = free.clone();
+        arrays.ceiling_standoff_m = vec![STANDOFF_M; free.len()];
+    }
+    let rig: Rig<T> = Rig::new(arrays).unwrap().cast().unwrap();
+    let poses: Vec<Pose<T>> = case
+        .poses
+        .into_iter()
+        .map(|mut p| {
+            if ceiling {
+                p.ceiling_position.clone_from(&p.backstop_position);
+                p.ceiling_normal.clone_from(&p.backstop_normal);
+            }
+            p.cast()
+        })
+        .collect();
+    let xs = (-SURFACE_MARGIN_M, (columns - 1) as f64 * SPACING_M + SURFACE_MARGIN_M);
+    let zs = (-((rows - 1) as f64) * SPACING_M - SURFACE_MARGIN_M, SURFACE_MARGIN_M);
+    let (body, body_triangles) = grid(-SURFACE_GAP_M, xs, zs, true);
+    let (layer, layer_triangles) = grid(SURFACE_GAP_M, xs, zs, false);
+    let input = ClothInput {
+        name: format!("bench {columns}x{rows}"),
+        cloth: (),
+        rig: rig.arrays().clone(),
+        triangles: vec![],
+        skin_rows: Some(SkinRows {
+            surface_triangles: body_triangles.len() as u32,
+            rows: (0..free.len() as u32).collect(),
+            standoff: vec![T::from_f64(STANDOFF_M); free.len()],
+        }),
+        sim_rows: vec![],
+        ceiling: ceiling.then(|| CeilingInput {
+            triangles: layer_triangles,
+            rest: layer.clone(),
+            pick_band: T::from_f64(PICK_BAND_M),
+            normal_area_min: T::from_f64(VERTEX_NORMAL_MIN_M2),
+        }),
+    };
+    let surface = SurfaceInput {
+        triangles: body_triangles,
+        rest: body.clone(),
+        pick_band: T::from_f64(PICK_BAND_M),
+        normal_area_min: T::from_f64(VERTEX_NORMAL_MIN_M2),
+    };
+    let kernel = Kernel::new(vec![input], Some(surface)).unwrap();
+    (kernel, poses, body, ceiling.then_some(layer))
+}
+
+/// Writes `rest` into `out`, widened to `T`.
+fn pose_surface<T: Real>(rest: &[[f32; 3]], out: &mut [[T; 3]]) {
+    for (o, v) in out.iter_mut().zip(rest) {
+        *o = v.map(|c| T::from_f64(f64::from(c)));
+    }
+}
+
+/// Milliseconds a frame of the stack: best and median of [`REPEATS`] runs of [`FRAMES`] frames. Each frame writes
+/// the window's end (the pins' pose, the skin surface and the ceiling), refits, steps and advances.
+fn time_stack<T: Real>(columns: usize, rows: usize, ceiling: bool) -> (f64, f64) {
+    let (mut kernel, poses, body, layer) = stack::<T>(columns, rows, ceiling);
+    kernel.layers_mut()[0].prev.clone_from(&poses[0]);
+    pose_surface(&body, kernel.prev_surface_mut().unwrap());
+    if let (Some(layer), Some(((), out))) = (&layer, kernel.layers_mut()[0].prev_ceiling_mut()) {
+        pose_surface(layer, out);
+    }
+    kernel.refit_prev().unwrap();
+    let mut frame = 0usize;
+    let mut run = |kernel: &mut Kernel<T, ()>, frames: usize| {
+        let start = Instant::now();
+        for _ in 0..frames {
+            kernel.layers_mut()[0].next.clone_from(&poses[frame % SWAY_FRAMES + 1]);
+            pose_surface(&body, kernel.next_surface_mut().unwrap());
+            if let (Some(layer), Some(((), out))) = (&layer, kernel.layers_mut()[0].next_ceiling_mut()) {
+                pose_surface(layer, out);
+            }
+            kernel.refit_next().unwrap();
+            kernel.step(8).unwrap();
+            kernel.advance();
+            frame += 1;
+        }
+        start.elapsed().as_secs_f64() * 1000.0 / frames as f64
+    };
+    run(&mut kernel, WARMUP_FRAMES);
+    let mut runs: Vec<f64> = (0..REPEATS).map(|_| run(&mut kernel, FRAMES)).collect();
+    black_box(kernel.layers()[0].state.x.as_slice());
+    runs.sort_by(f64::total_cmp);
+    (runs[0], runs[REPEATS / 2])
+}
+
 fn main() {
     println!(
         "{} {}, release, one thread; ms per 60 Hz frame, best (median) of {REPEATS} runs of {FRAMES} frames\n",
@@ -289,6 +439,20 @@ fn main() {
             let (b64, m64) = time(rig64, &case.poses);
             println!(
                 "| {} ({columns} x {rows}) | {d} | {s} | {label} | {b32:.3} ({m32:.3}) | {b64:.3} ({m64:.3}) |",
+                columns * rows
+            );
+        }
+    }
+    println!("\nThe stack (`Kernel`), no colliders, every backstop row picked on the skin surface:\n");
+    println!("| particles | ceiling rows | f32 | f64 |");
+    println!("|---|---|---|---|");
+    for (columns, rows) in [(14, 14), (24, 16), (48, 36)] {
+        for ceiling in [false, true] {
+            let (b32, m32) = time_stack::<f32>(columns, rows, ceiling);
+            let (b64, m64) = time_stack::<f64>(columns, rows, ceiling);
+            let count = if ceiling { columns * (rows - 1) } else { 0 };
+            println!(
+                "| {} ({columns} x {rows}) | {count} | {b32:.3} ({m32:.3}) | {b64:.3} ({m64:.3}) |",
                 columns * rows
             );
         }

@@ -12,7 +12,7 @@ use core::fmt;
 /// The arrays of a cloth, as the golden files and the export carry them. Plain data: [`Rig::new`] checks it.
 ///
 /// `N` particles, `D` distance constraints, `S` bend stencils, `T` tethers, `M` max-distance rows, `K`
-/// backstop rows, `C` capsules and `P` spheres.
+/// backstop rows, `L` ceiling rows, `C` capsules and `P` spheres.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RigArrays<T> {
     /// The cloth's name, for refusals.
@@ -57,6 +57,12 @@ pub struct RigArrays<T> {
     pub backstop_particle: Vec<u32>,
     /// The backstop's offset b, metres, 0 or more, `K`.
     pub backstop_offset_m: Vec<T>,
+    /// Free particles a skinned layer worn over the cloth covers, each once, `L` (spec 4.3, `Ladvien/golem_mcp`
+    /// issue 327). Each has a backstop row: the stack shares the room between the two surfaces (the pinch rule,
+    /// [`crate::kernel`]). The ceiling's plane comes with the pose.
+    pub ceiling_particle: Vec<u32>,
+    /// How far inside the layer's surface each must stay, metres, 0 or more, `L`. The stack reads it; the step does not.
+    pub ceiling_standoff_m: Vec<T>,
     /// Radius of each capsule at its end `a`, above 0, `C`. Its end points come with the pose.
     pub capsule_radius_a_m: Vec<T>,
     /// Radius of each capsule at its end `b`, above 0, `C`: a tapered capsule is the hull of the two end spheres
@@ -109,8 +115,14 @@ pub enum RigRule {
     NonPositiveMaxDistance,
     /// Backstop rows for some free particles but not all.
     BackstopIncomplete,
-    /// A backstop offset below 0.
+    /// A backstop offset, or a ceiling's standoff, below 0.
     NegativeBackstopOffset,
+    /// A ceiling row on a pin.
+    CeilingOnPinnedParticle,
+    /// Ceiling rows on a cloth with no backstop: the pinch rule shares the room between the two.
+    CeilingWithoutBackstop,
+    /// Ceiling rows and a ceiling surface with no triangle.
+    CeilingSurfaceMissing,
     /// A capsule or sphere radius of 0 or less.
     NonPositiveColliderRadius,
     /// Damping outside `0 <= damping_per_s / 480 < 1`.
@@ -142,6 +154,9 @@ impl RigRule {
             Self::NonPositiveMaxDistance => "non_positive_max_distance",
             Self::BackstopIncomplete => "backstop_incomplete",
             Self::NegativeBackstopOffset => "negative_backstop_offset",
+            Self::CeilingOnPinnedParticle => "ceiling_on_pinned_particle",
+            Self::CeilingWithoutBackstop => "ceiling_without_backstop",
+            Self::CeilingSurfaceMissing => "ceiling_surface_missing",
             Self::NonPositiveColliderRadius => "non_positive_collider_radius",
             Self::DampingOutOfRange => "damping_out_of_range",
         }
@@ -219,6 +234,8 @@ impl<T: Real> Rig<T> {
             max_distance_m: v1(&a.max_distance_m),
             backstop_particle: a.backstop_particle.clone(),
             backstop_offset_m: v1(&a.backstop_offset_m),
+            ceiling_particle: a.ceiling_particle.clone(),
+            ceiling_standoff_m: v1(&a.ceiling_standoff_m),
             capsule_radius_a_m: v1(&a.capsule_radius_a_m),
             capsule_radius_b_m: v1(&a.capsule_radius_b_m),
             sphere_radius_m: v1(&a.sphere_radius_m),
@@ -430,6 +447,31 @@ fn validate<T: Real>(a: &RigArrays<T>) -> Result<(), RigError> {
     }
     if a.backstop_offset_m.iter().any(|&b| b < T::ZERO) {
         return Err(refuse(RigRule::NegativeBackstopOffset, "a backstop offset is negative".into()));
+    }
+
+    // Ceiling: free particles, each once, each with a backstop row.
+    same("ceiling_standoff_m", a.ceiling_standoff_m.len(), a.ceiling_particle.len(), "ceiling_particle")?;
+    for &i in &a.ceiling_particle {
+        index("ceiling_particle", i)?;
+    }
+    cover(&refuse, "ceiling_particle", &a.ceiling_particle, &free)?;
+    if let Some(&i) = a.ceiling_particle.iter().find(|&&i| !free[i as usize]) {
+        return Err(refuse(
+            RigRule::CeilingOnPinnedParticle,
+            format!("particle {i} is a pin and has a ceiling row"),
+        ));
+    }
+    if !a.ceiling_particle.is_empty() && k == 0 {
+        return Err(refuse(
+            RigRule::CeilingWithoutBackstop,
+            "a ceiling pinches against the backstop, and this cloth has none".into(),
+        ));
+    }
+    if a.ceiling_standoff_m.iter().any(|x| !x.is_finite()) {
+        return Err(refuse(RigRule::NonFinite, "a ceiling's standoff is not finite".into()));
+    }
+    if a.ceiling_standoff_m.iter().any(|&s| s < T::ZERO) {
+        return Err(refuse(RigRule::NegativeBackstopOffset, "a ceiling's standoff is negative".into()));
     }
 
     // Colliders.

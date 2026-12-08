@@ -27,6 +27,11 @@ pub struct Pose<T> {
     pub capsule_b: Vec<[T; 3]>,
     /// The centre of each sphere, `P`.
     pub sphere_centre: Vec<[T; 3]>,
+    /// The plane each ceiling row keeps its particle inside of, `L`: a point the stack puts there from the ceiling's
+    /// surface (the pose layer leaves it alone).
+    pub ceiling_position: Vec<[T; 3]>,
+    /// Its normal, pointing into the layer's inside, toward the cloth, `L`. Unit length at a pose.
+    pub ceiling_normal: Vec<[T; 3]>,
 }
 
 /// The plane over the triangle `a`, `b`, `c`: the point of the triangle at the barycentric weights `share`, moved
@@ -84,6 +89,8 @@ impl<T: Real> Pose<T> {
             capsule_a: row(a.capsule_radius_a_m.len()),
             capsule_b: row(a.capsule_radius_a_m.len()),
             sphere_centre: row(a.sphere_radius_m.len()),
+            ceiling_position: row(a.ceiling_particle.len()),
+            ceiling_normal: row(a.ceiling_particle.len()),
         }
     }
 
@@ -97,6 +104,8 @@ impl<T: Real> Pose<T> {
             ("capsule_a", self.capsule_a.len(), a.capsule_radius_a_m.len()),
             ("capsule_b", self.capsule_b.len(), a.capsule_radius_a_m.len()),
             ("sphere_centre", self.sphere_centre.len(), a.sphere_radius_m.len()),
+            ("ceiling_position", self.ceiling_position.len(), a.ceiling_particle.len()),
+            ("ceiling_normal", self.ceiling_normal.len(), a.ceiling_particle.len()),
         ] {
             if len != expected {
                 return Err(PoseError { detail: format!("{name} has {len} rows, the cloth has {expected}") });
@@ -115,6 +124,8 @@ impl<T: Real> Pose<T> {
             capsule_a: c(&self.capsule_a),
             capsule_b: c(&self.capsule_b),
             sphere_centre: c(&self.sphere_centre),
+            ceiling_position: c(&self.ceiling_position),
+            ceiling_normal: c(&self.ceiling_normal),
         }
     }
 
@@ -133,5 +144,7 @@ impl<T: Real> Pose<T> {
         lerp(&a.capsule_a, &b.capsule_a, t, &mut out.capsule_a);
         lerp(&a.capsule_b, &b.capsule_b, t, &mut out.capsule_b);
         lerp(&a.sphere_centre, &b.sphere_centre, t, &mut out.sphere_centre);
+        lerp(&a.ceiling_position, &b.ceiling_position, t, &mut out.ceiling_position);
+        lerp(&a.ceiling_normal, &b.ceiling_normal, t, &mut out.ceiling_normal);
     }
 }

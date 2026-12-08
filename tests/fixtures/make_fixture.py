@@ -1,4 +1,4 @@
-"""Writes the bevy_drape test fixtures with golem_mcp's own worker, forcing the cape and the skirt to be simulated.
+"""Writes the bevy_drape test fixtures with golem_mcp's own worker, forcing the cape, the skirt and the dress to be simulated.
 
 Run from a golem_mcp checkout at the commit named in tests/fixtures/README.md:
 

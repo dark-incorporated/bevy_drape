@@ -107,6 +107,22 @@ pub fn pose_surface(surface: &SkinSurface, mats: &[Skinning], out: &mut [[f32; 3
     Ok(())
 }
 
+/// A cloth's ceiling surface (spec 4.3) posed by the skinning matrices `mats` of the cloth's skin, as
+/// [`pose_surface`] poses the skin surface. `out` has the ceiling surface's vertex count.
+pub fn pose_ceiling(cloth: &FileCloth, mats: &[Skinning], out: &mut [[f32; 3]]) -> Result<(), SkinError> {
+    let Some(ceiling) = &cloth.ceiling else { return Ok(()) };
+    if !mats.iter().flatten().flatten().all(|v| v.is_finite()) {
+        return Err(SkinError {
+            cloth: cloth.name.clone(),
+            detail: "a skinning matrix holds a NaN or an infinity".to_owned(),
+        });
+    }
+    for (v, o) in out.iter_mut().enumerate() {
+        *o = blend(mats, ceiling.joints[v], ceiling.weights[v], ceiling.position[v], true);
+    }
+    Ok(())
+}
+
 /// Skins points by the particles' own pin weights: `points[i]` carried by the matrices as particle `i` is.
 pub fn skin_particles(cloth: &FileCloth, points: &[[f32; 3]], mats: &[Skinning]) -> Vec<[f32; 3]> {
     points

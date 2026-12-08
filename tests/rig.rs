@@ -1,8 +1,11 @@
 //! A rig the step cannot run safely is refused by name, and the name is the reference's. Each case breaks a valid
-//! rig in one way and expects that rule; a second test checks that the table names every rule the crate has.
+//! rig in one way and expects that rule. The rules only the stack can check (a ceiling's surface, and the backstop
+//! row a ceiling pinches against) are refused by `Kernel::new`: a second table breaks a valid stack in one way each.
+//! A third test checks that the two tables name every rule the crate has.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use bevy_drape::kernel::{CeilingInput, ClothInput, Kernel, KernelError, SimRead};
 use bevy_drape::{ClothSim, Pose, Rig, RigArrays, RigRule, State, StepError};
 
 /// Particle 0 is a pin; 1, 2 and 3 hang from it. Two distance rows in two colours, one bend stencil, a tether each.
@@ -29,6 +32,8 @@ fn valid() -> RigArrays<f64> {
         max_distance_m: vec![],
         backstop_particle: vec![],
         backstop_offset_m: vec![],
+        ceiling_particle: vec![],
+        ceiling_standoff_m: vec![],
         capsule_radius_a_m: vec![0.05],
         capsule_radius_b_m: vec![0.03],
         sphere_radius_m: vec![0.05],
@@ -37,7 +42,7 @@ fn valid() -> RigArrays<f64> {
 
 type Break = fn(&mut RigArrays<f64>);
 
-const CASES: [(RigRule, Break); 25] = [
+const CASES: [(RigRule, Break); 28] = [
     (RigRule::WrongShape, |a| a.inverse_mass.pop().map(drop).unwrap()),
     (RigRule::WrongShape, |a| a.capsule_radius_b_m.push(0.03)),
     (RigRule::NonFinite, |a| a.rest[1][2] = f64::NAN),
@@ -76,14 +81,84 @@ const CASES: [(RigRule, Break); 25] = [
         a.backstop_particle = vec![1, 2, 3];
         a.backstop_offset_m = vec![0.0, -0.01, 0.0];
     }),
+    (RigRule::NegativeBackstopOffset, |a| {
+        a.backstop_particle = vec![1, 2, 3];
+        a.backstop_offset_m = vec![0.0; 3];
+        a.ceiling_particle = vec![1, 2];
+        a.ceiling_standoff_m = vec![0.005, -0.005];
+    }),
     (RigRule::NonPositiveColliderRadius, |a| a.sphere_radius_m[0] = 0.0),
     (RigRule::NonPositiveColliderRadius, |a| a.capsule_radius_b_m[0] = 0.0),
     (RigRule::DampingOutOfRange, |a| a.damping_per_s = 480.0),
+    (RigRule::CeilingOnPinnedParticle, |a| {
+        a.backstop_particle = vec![1, 2, 3];
+        a.backstop_offset_m = vec![0.0; 3];
+        a.ceiling_particle = vec![0];
+        a.ceiling_standoff_m = vec![0.0];
+    }),
+    (RigRule::CeilingWithoutBackstop, |a| {
+        a.ceiling_particle = vec![1];
+        a.ceiling_standoff_m = vec![0.0];
+    }),
+];
+
+/// A stack the kernel builds: `skirt` (the valid rig), then `cape` (the valid rig with a backstop row on every free
+/// particle, each reading the skirt's one triangle, and a ceiling on every free particle: two triangles over four
+/// vertices, wound inward).
+fn valid_stack() -> Vec<ClothInput<f64, ()>> {
+    let skirt = ClothInput {
+        name: "skirt".into(),
+        cloth: (),
+        rig: RigArrays { name: "skirt".into(), ..valid() },
+        triangles: vec![[1, 2, 3]],
+        skin_rows: None,
+        sim_rows: vec![],
+        ceiling: None,
+    };
+    let cape = ClothInput {
+        name: "cape".into(),
+        cloth: (),
+        rig: RigArrays {
+            name: "cape".into(),
+            backstop_particle: vec![1, 2, 3],
+            backstop_offset_m: vec![0.0; 3],
+            ceiling_particle: vec![1, 2, 3],
+            ceiling_standoff_m: vec![0.005; 3],
+            ..valid()
+        },
+        triangles: vec![[1, 2, 3]],
+        skin_rows: None,
+        sim_rows: (0..3)
+            .map(|row| SimRead { row, cloth: 0, triangle: 0, weights: [1.0 / 3.0; 3], standoff: 0.005 })
+            .collect(),
+        ceiling: Some(CeilingInput {
+            triangles: vec![[0, 2, 1], [0, 3, 2]],
+            rest: vec![[-0.1, 0.05, 0.05], [0.2, 0.05, 0.05], [0.2, 0.05, -0.3], [-0.1, 0.05, -0.3]],
+            pick_band: 0.01,
+            normal_area_min: 1e-12,
+        }),
+    };
+    vec![skirt, cape]
+}
+
+type BreakStack = fn(&mut ClothInput<f64, ()>);
+
+/// Each breaks the cape of [`valid_stack`].
+const KERNEL_CASES: [(RigRule, BreakStack); 5] = [
+    (RigRule::CeilingSurfaceMissing, |c| c.ceiling = None),
+    (RigRule::CeilingSurfaceMissing, |c| c.ceiling.as_mut().unwrap().triangles.clear()),
+    (RigRule::IndexOutOfRange, |c| c.ceiling.as_mut().unwrap().triangles[1] = [0, 3, 4]),
+    (RigRule::DegenerateConstraint, |c| c.ceiling.as_mut().unwrap().triangles[0] = [0, 2, 0]),
+    // Particle 3's backstop row reads neither the skin nor a cloth, so its ceiling has nothing to pinch against.
+    (RigRule::CeilingWithoutBackstop, |c| {
+        c.sim_rows.pop();
+    }),
 ];
 
 #[test]
 fn a_valid_rig_is_accepted() {
     Rig::new(valid()).unwrap();
+    Kernel::new(valid_stack(), None).unwrap();
 }
 
 #[test]
@@ -99,8 +174,22 @@ fn every_broken_rig_is_refused_by_the_rule_it_breaks() {
 }
 
 #[test]
+fn every_broken_stack_is_refused_by_the_kernel_under_the_rule_it_breaks() {
+    for (case, (rule, breaker)) in KERNEL_CASES.into_iter().enumerate() {
+        let mut stack = valid_stack();
+        breaker(&mut stack[1]);
+        let Err(KernelError::Rig(error)) = Kernel::new(stack, None) else {
+            panic!("case {case}: the kernel did not refuse the rig ({})", rule.name());
+        };
+        assert_eq!(error.rule, rule, "case {case}: {error}");
+        assert_eq!(error.cloth, "cape");
+        assert!(error.to_string().contains(rule.name()), "{error}");
+    }
+}
+
+#[test]
 fn the_table_names_every_rule() {
-    // A new `RigRule` makes this match fail to compile until the table above has a case for it.
+    // A new `RigRule` makes this match fail to compile until one of the tables above has a case for it.
     fn index(rule: RigRule) -> usize {
         match rule {
             RigRule::WrongShape => 0,
@@ -126,10 +215,16 @@ fn the_table_names_every_rule() {
             RigRule::NegativeBackstopOffset => 20,
             RigRule::NonPositiveColliderRadius => 21,
             RigRule::DampingOutOfRange => 22,
+            RigRule::CeilingOnPinnedParticle => 23,
+            RigRule::CeilingWithoutBackstop => 24,
+            RigRule::CeilingSurfaceMissing => 25,
         }
     }
-    let mut seen = [false; 23];
+    let mut seen = [false; 26];
     for (rule, _) in CASES {
+        seen[index(rule)] = true;
+    }
+    for (rule, _) in KERNEL_CASES {
         seen[index(rule)] = true;
     }
     assert!(seen.iter().all(|&s| s), "a rule has no case");

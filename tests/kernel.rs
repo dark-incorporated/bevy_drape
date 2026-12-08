@@ -37,6 +37,8 @@ fn rig<T: Real>(name: &str, y: f64) -> RigArrays<T> {
         max_distance_m: vec![],
         backstop_particle: vec![1, 2, 3],
         backstop_offset_m: vec![v(0.0); 3],
+        ceiling_particle: vec![],
+        ceiling_standoff_m: vec![],
         capsule_radius_a_m: vec![],
         capsule_radius_b_m: vec![],
         sphere_radius_m: vec![],
@@ -66,6 +68,7 @@ fn cloth<T: Real>(
         triangles: TRIANGLES.to_vec(),
         skin_rows,
         sim_rows,
+        ceiling: None,
     }
 }
 

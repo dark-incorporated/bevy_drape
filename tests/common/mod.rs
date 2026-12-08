@@ -134,6 +134,109 @@ pub fn cloth(json: &mut serde_json::Value) -> &mut serde_json::Value {
     &mut json["extensions"]["DARKINC_xpbd_cloth"]["cloths"][0]
 }
 
+/// The byte offset of an accessor's first element in the BIN chunk.
+pub fn offset_of(json: &serde_json::Value, accessor: usize) -> usize {
+    let a = &json["accessors"][accessor];
+    let view = &json["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
+    view["byteOffset"].as_u64().unwrap_or(0) as usize + a["byteOffset"].as_u64().unwrap_or(0) as usize
+}
+
+/// The bytes of accessor `a`, `row_bytes` a row.
+fn accessor_bytes<'b>(json: &serde_json::Value, bin: &'b [u8], a: usize, row_bytes: usize) -> &'b [u8] {
+    let at = offset_of(json, a);
+    &bin[at..at + json["accessors"][a]["count"].as_u64().unwrap() as usize * row_bytes]
+}
+
+/// Appends `bytes`, `count` rows of `kind` (`"SCALAR"`, `"VEC3"`, ...) of `component` (a glTF component type), to the
+/// BIN chunk as a new accessor, and returns its index.
+fn push_accessor(
+    json: &mut serde_json::Value,
+    bin: &mut Vec<u8>,
+    bytes: &[u8],
+    count: usize,
+    component: u32,
+    kind: &str,
+) -> usize {
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let views = json["bufferViews"].as_array_mut().unwrap();
+    views.push(serde_json::json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": bytes.len()}));
+    let view = views.len() - 1;
+    bin.extend_from_slice(bytes);
+    json["buffers"][0]["byteLength"] = serde_json::json!(bin.len());
+    let accessors = json["accessors"].as_array_mut().unwrap();
+    accessors.push(
+        serde_json::json!({"bufferView": view, "componentType": component, "count": count, "type": kind}),
+    );
+    accessors.len() - 1
+}
+
+/// glTF's component types.
+const FLOAT: u32 = 5126;
+const UNSIGNED_INT: u32 = 5125;
+const UNSIGNED_SHORT: u32 = 5123;
+
+/// The fixture `name` with a ceiling (spec 4.3) on its first cloth, in the arrays golem writes: a row of `standoff` on
+/// every free particle, under a shell `offset` outside the file's skin surface (each vertex moved along its
+/// area-weighted normal, carried by the same joints and weights, in its own accessors), its triangles reversed so that
+/// it is wound inward. No outfit golem ships gives `regular_male` a ceiling (a belt over a dress, the townsfolk, the
+/// traveller with gloves, a skirt or a dress with boots and a cape with a scarf were drafted at `golem_mcp` `df9f1adb`:
+/// none has a ceiling row), so the tests that need one build it on golem's own file.
+pub fn with_ceiling(name: &str, offset: f32, standoff: f32) -> Vec<u8> {
+    let bytes = std::fs::read(fixtures().join(name)).unwrap();
+    let (mut json, mut bin) = glb_parts(&bytes);
+    let surface = json["extensions"]["DARKINC_xpbd_cloth"]["surface"].clone();
+    let index = |key: &str| surface[key].as_u64().unwrap() as usize;
+    let f32s = |b: &[u8]| b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect::<Vec<_>>();
+    let u32s = |b: &[u8]| b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect::<Vec<_>>();
+    let position = f32s(accessor_bytes(&json, &bin, index("position"), 12));
+    let triangles = u32s(accessor_bytes(&json, &bin, index("triangles"), 12)).as_chunks::<3>().0.to_vec();
+    let joints = accessor_bytes(&json, &bin, index("joints"), 8).to_vec();
+    let weights = accessor_bytes(&json, &bin, index("weights"), 16).to_vec();
+    let vertices = position.len() / 3;
+
+    let at = |v: u32| core::array::from_fn::<f64, 3, _>(|k| f64::from(position[3 * v as usize + k]));
+    let mut normal = vec![[0.0_f64; 3]; vertices];
+    for t in &triangles {
+        let (a, b, c) = (at(t[0]), at(t[1]), at(t[2]));
+        let (e, f) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+        let n = [e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0]];
+        for &v in t {
+            (0..3).for_each(|k| normal[v as usize][k] += n[k]);
+        }
+    }
+    let mut shell = Vec::with_capacity(position.len() * 4);
+    for (v, n) in normal.iter().enumerate() {
+        let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        for k in 0..3 {
+            let moved = f64::from(position[3 * v + k]) + n[k] / length * f64::from(offset);
+            shell.extend_from_slice(&(moved as f32).to_le_bytes());
+        }
+    }
+    let inward: Vec<u8> =
+        triangles.iter().flat_map(|t| [t[0], t[2], t[1]]).flat_map(u32::to_le_bytes).collect();
+
+    let mass = cloth(&mut json)["particles"]["inverseMass"].as_u64().unwrap() as usize;
+    let inverse_mass = f32s(accessor_bytes(&json, &bin, mass, 4));
+    let free: Vec<u32> = (0..inverse_mass.len() as u32).filter(|&i| inverse_mass[i as usize] > 0.0).collect();
+    let rows: Vec<u8> = free.iter().flat_map(|i| i.to_le_bytes()).collect();
+    let standoffs: Vec<u8> = free.iter().flat_map(|_| standoff.to_le_bytes()).collect();
+
+    let ceiling = serde_json::json!({
+        "particle": push_accessor(&mut json, &mut bin, &rows, free.len(), UNSIGNED_INT, "SCALAR"),
+        "standoff": push_accessor(&mut json, &mut bin, &standoffs, free.len(), FLOAT, "SCALAR"),
+        "surface": {
+            "position": push_accessor(&mut json, &mut bin, &shell, vertices, FLOAT, "VEC3"),
+            "joints": push_accessor(&mut json, &mut bin, &joints, vertices, UNSIGNED_SHORT, "VEC4"),
+            "weights": push_accessor(&mut json, &mut bin, &weights, vertices, FLOAT, "VEC4"),
+            "triangles": push_accessor(&mut json, &mut bin, &inward, triangles.len(), UNSIGNED_INT, "VEC3"),
+        },
+    });
+    cloth(&mut json)["ceiling"] = ceiling;
+    glb_join(&json, &bin)
+}
+
 /// The log of this process, captured. A global subscriber is installed once for a process, so a test binary that
 /// reads the log holds one test.
 #[derive(Clone, Default)]

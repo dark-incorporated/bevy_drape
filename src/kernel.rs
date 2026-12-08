@@ -18,12 +18,28 @@
 //! [`Kernel::step`]. A caller whose windows follow one another calls [`Kernel::advance`] after a step, which makes
 //! the window's end the next one's start; one whose windows do not (the evaluator's hold after a ramp) writes
 //! `prev` again.
+//!
+//! # The ceiling (spec 4.3, `Ladvien/golem_mcp` issue 327)
+//!
+//! A skinned layer worn over a cloth (a belt over a dress, boots over trousers) is a surface the cloth must stay inside
+//! of: the cloth's ceiling ([`CeilingInput`]), its own surface, wound inward so that a plane's normal points from the
+//! layer to the cloth under it. The caller poses it at both ends of every window as it poses the skin surface
+//! ([`Layer::prev_ceiling_mut`], [`Layer::next_ceiling_mut`], refitted by [`Kernel::refit_prev`] and
+//! [`Kernel::refit_next`]). A ceiling row's plane is made as a skin row's ([`crate::surface`]) on that surface, at the
+//! row's standoff: wound inward, the inside of a cuff is a groove, which the groove offset reads as it reads an armpit
+//! (the outside with a negated standoff would read it as a ridge).
+//!
+//! Where the backstop and the ceiling leave a particle less room than their two standoffs, the room is shared (the
+//! pinch rule, [`pinch_share`]): with both planes made at standoff 0, `axis = n_b - n_c`, `room = axis . (q_c - q_b) /
+//! |axis|`; where the surfaces face each other (`n_b . n_c < 0`) and `room < s_b + s_c`, both standoffs are multiplied by
+//! `k = clamp(room / (s_b + s_c), 0, 1)`, so the two planes meet and the particle rests between the surfaces at the same
+//! fraction of the gap. `k` is made for the window's start and for its end each.
 
 use crate::pose::{Pose, triangle_plane};
 use crate::real::Real;
-use crate::rig::{Rig, RigArrays, RigError};
+use crate::rig::{Rig, RigArrays, RigError, RigRule};
 use crate::step::{ClothSim, State, StepError};
-use crate::surface::{self, Bvh, Normals, Posed, SurfaceError, Topology};
+use crate::surface::{self, Bvh, Candidate, Normals, Posed, SurfaceError, Topology, Wall};
 use core::fmt;
 
 /// Why a stack cannot be built or stepped.
@@ -112,6 +128,21 @@ pub struct SimRead<T> {
     pub standoff: T,
 }
 
+/// The surface a cloth's ceiling rows read: the triangles of the skinned layers worn over it within reach, wound
+/// inward (each layer's faces reversed), and their vertices at rest. The rows and their standoffs are the rig's
+/// (`ceiling_particle`, `ceiling_standoff_m`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CeilingInput<T> {
+    /// The triangles over the vertices, wound inward.
+    pub triangles: Vec<[u32; 3]>,
+    /// The vertices at rest, whose order the hierarchy is built in.
+    pub rest: Vec<[f32; 3]>,
+    /// As [`SurfaceInput::pick_band`].
+    pub pick_band: T,
+    /// As [`SurfaceInput::normal_area_min`].
+    pub normal_area_min: T,
+}
+
 /// A cloth for the stack: its rig, its proxy's triangles, the rows of its backstop, and a cloth `C` the kernel
 /// carries and never reads.
 #[derive(Debug, Clone)]
@@ -128,6 +159,8 @@ pub struct ClothInput<T, C> {
     pub skin_rows: Option<SkinRows<T>>,
     /// The backstop rows that read a cloth below.
     pub sim_rows: Vec<SimRead<T>>,
+    /// The surface the ceiling rows read, if the rig has any.
+    pub ceiling: Option<CeilingInput<T>>,
 }
 
 /// The skin surface the skin rows read: topology, and rest vertices for the hierarchy that finds the nearest
@@ -155,6 +188,43 @@ struct Read<T> {
     standoff: Vec<T>,
 }
 
+/// Where the backstop row of a ceiling row's particle gets its plane: the `k`-th skin row, or row `k` of the `r`-th read
+/// of an inner cloth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Under {
+    Skin(usize),
+    Sim(usize, usize),
+}
+
+/// A cloth's ceiling: its surface posed at the two ends of a window, and each row's backstop row and band.
+#[derive(Debug, Clone)]
+struct Ceiling<T: Real> {
+    surface: Skin<T>,
+    /// The backstop row (`0..K`) of each ceiling row's particle, `L`.
+    row: Vec<u32>,
+    /// Where that row's plane comes from, `L`.
+    under: Vec<Under>,
+    /// That row's standoff, `L`.
+    under_standoff: Vec<T>,
+    /// The triangle each row picked last window, tried first in the next.
+    hints: Vec<Option<u32>>,
+    /// Each row's share of its standoffs in the window's pose being made (the pinch rule), `L`.
+    share: Vec<T>,
+    /// The candidates of every row, row after row; row `j`'s end at `band_end[j]`.
+    band: Vec<Candidate<T>>,
+    band_end: Vec<usize>,
+}
+
+/// What the pinch rule did in a layer's last window, counted at the window's end: ceiling rows whose standoffs it
+/// shrank, and of those, rows it left no room at all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CeilingReport {
+    /// Rows whose two standoffs were shrunk to their share of the room.
+    pub pinched: u32,
+    /// Rows whose surfaces met or crossed: both standoffs at 0.
+    pub no_room: u32,
+}
+
 /// One cloth of the stack: its compiled step, its state and its poses.
 #[derive(Debug, Clone)]
 pub struct Layer<T: Real, C> {
@@ -179,6 +249,13 @@ pub struct Layer<T: Real, C> {
     start: Pose<T>,
     end: Pose<T>,
     reads: Vec<Read<T>>,
+    /// The candidates of every skin row in the window, row after row; row `k`'s end at `skin_band_end[k]`.
+    skin_band: Vec<Candidate<T>>,
+    skin_band_end: Vec<usize>,
+    /// Each backstop row's share of its standoff in the pose being made, `K`: 1 but where the pinch rule shrank it.
+    scale: Vec<T>,
+    ceiling: Option<Ceiling<T>>,
+    ceiling_report: CeilingReport,
 }
 
 impl<T: Real, C> Layer<T, C> {
@@ -204,9 +281,36 @@ impl<T: Real, C> Layer<T, C> {
     pub fn skin_rows(&self) -> Option<&SkinRows<T>> {
         self.skin_rows.as_ref()
     }
+
+    /// What the pinch rule did in the last window.
+    pub fn ceiling_report(&self) -> CeilingReport {
+        self.ceiling_report
+    }
+
+    /// The ceiling surface's vertices at the start of the next window, to be written, with the cloth that poses them
+    /// (`None` if the cloth has no ceiling). [`Kernel::refit_prev`] must follow.
+    pub fn prev_ceiling_mut(&mut self) -> Option<(&C, &mut [[T; 3]])> {
+        self.ceiling.as_mut().map(|c| (&self.cloth, c.surface.prev_mut()))
+    }
+
+    /// The ceiling surface's vertices at the end of the next window, to be written, with the cloth that poses them
+    /// (`None` if the cloth has no ceiling). [`Kernel::refit_next`] must follow.
+    pub fn next_ceiling_mut(&mut self) -> Option<(&C, &mut [[T; 3]])> {
+        self.ceiling.as_mut().map(|c| (&self.cloth, c.surface.next_mut()))
+    }
+
+    /// The ceiling surface's vertices at the start of the next window.
+    pub fn prev_ceiling(&self) -> Option<&[[T; 3]]> {
+        self.ceiling.as_ref().map(|c| c.surface.prev.vertices.as_slice())
+    }
+
+    /// The ceiling surface's vertices at the end of the next window.
+    pub fn next_ceiling(&self) -> Option<&[[T; 3]]> {
+        self.ceiling.as_ref().map(|c| c.surface.next.vertices.as_slice())
+    }
 }
 
-/// The skin surface, posed at the two ends of a window.
+/// A surface rows pick on (the skin surface, or a cloth's ceiling), posed at the two ends of a window.
 #[derive(Debug, Clone)]
 struct Skin<T: Real> {
     pick_band: T,
@@ -218,6 +322,109 @@ struct Skin<T: Real> {
     /// The vertex normals of `prev` and of `next`, one set for each count of triangles a cloth reads.
     prev_normals: Vec<Normals<T>>,
     next_normals: Vec<Normals<T>>,
+}
+
+impl<T: Real> Skin<T> {
+    /// The surface of `input`, with one set of vertex normals for each count of triangles in `limits` (ascending).
+    fn new(
+        triangles: Vec<[u32; 3]>,
+        rest: &[[f32; 3]],
+        pick_band: T,
+        normal_area_min: T,
+        limits: &[u32],
+    ) -> Self {
+        let topology = Topology::new(triangles, rest.len());
+        let bvh = Bvh::build(&topology, rest);
+        let posed = Posed::new(rest.len(), &bvh);
+        let normals: Vec<Normals<T>> = limits.iter().map(|&limit| Normals::new(rest.len(), limit)).collect();
+        Self {
+            pick_band,
+            normal_area_min,
+            topology,
+            bvh,
+            prev: posed.clone(),
+            next: posed,
+            prev_normals: normals.clone(),
+            next_normals: normals,
+        }
+    }
+
+    fn prev_mut(&mut self) -> &mut [[T; 3]] {
+        self.prev_normals.iter_mut().for_each(Normals::clear);
+        self.prev.vertices.as_mut_slice()
+    }
+
+    fn next_mut(&mut self) -> &mut [[T; 3]] {
+        self.next_normals.iter_mut().for_each(Normals::clear);
+        self.next.vertices.as_mut_slice()
+    }
+
+    fn advance(&mut self) {
+        core::mem::swap(&mut self.prev, &mut self.next);
+        core::mem::swap(&mut self.prev_normals, &mut self.next_normals);
+    }
+
+    /// The band of the row at `p` on the surface at the window's end, among its first `limit` triangles, into `out`
+    /// (cleared first); `hint` is updated. `None` when no triangle is below `limit`.
+    fn band(&self, p: [T; 3], limit: u32, hint: &mut Option<u32>, out: &mut Vec<Candidate<T>>) -> Option<()> {
+        let face =
+            surface::band(&self.topology, &self.bvh, &self.next, p, self.pick_band, limit, *hint, out)?;
+        *hint = Some(face);
+        Some(())
+    }
+
+    /// The plane of the row at `p` with `candidates`, on the surface at the window's end (`end`) or its start, its
+    /// vertex normals from set `set`.
+    #[allow(clippy::too_many_arguments)]
+    fn plane(
+        &mut self,
+        end: bool,
+        set: usize,
+        candidates: &[Candidate<T>],
+        standoff: T,
+        p: [T; 3],
+        walls: &mut Vec<Wall<T>>,
+    ) -> Result<([T; 3], [T; 3]), SurfaceError> {
+        let (posed, normals) = if end {
+            (&self.next, &mut self.next_normals[set])
+        } else {
+            (&self.prev, &mut self.prev_normals[set])
+        };
+        surface::blend_plane_kept(
+            &self.topology,
+            &posed.vertices,
+            normals,
+            candidates,
+            standoff,
+            p,
+            walls,
+            self.normal_area_min,
+        )
+    }
+}
+
+/// The pinch rule: the share `k` of both standoffs a particle's backstop and ceiling planes keep, from the two planes
+/// at standoff 0 (point `qb`, normal `nb` of the backstop; `qc`, `nc` of the ceiling, its normal pointing into the
+/// layer's inside) and the two standoffs `sb`, `sc`. Surfaces that do not face each other (`nb . nc >= 0`) do not
+/// pinch: 1. Where they leave less room along `(nb - nc) / |nb - nc|` than both standoffs, `room / (sb + sc)` clamped to
+/// `[0, 1]`. This is `golem_blender.dressing.xpbd.stack.pinch_share`, in the same order.
+pub fn pinch_share<T: Real>(qb: [T; 3], nb: [T; 3], sb: T, qc: [T; 3], nc: [T; 3], sc: T) -> T {
+    let dot = |a: [T; 3], b: [T; 3]| (a[0] * b[0] + a[1] * b[1]) + a[2] * b[2];
+    let axis = [nb[0] - nc[0], nb[1] - nc[1], nb[2] - nc[2]];
+    let facing = dot(nb, nc) < T::ZERO;
+    if !facing {
+        return T::ONE;
+    }
+    let length = dot(axis, axis).sqrt();
+    let room = dot(axis, [qc[0] - qb[0], qc[1] - qb[1], qc[2] - qb[2]]) / length;
+    let need = sb + sc;
+    if !(room < need && need > T::ZERO) {
+        return T::ONE;
+    }
+    // numpy's maximum and minimum, as the reference has them: `max(x, 0)` is `x` where `x >= 0`.
+    let share = room / need;
+    let share = if share >= T::ZERO { share } else { T::ZERO };
+    if share <= T::ONE { share } else { T::ONE }
 }
 
 /// The cloths of a character in stepping order.
@@ -246,21 +453,7 @@ impl<T: Real, C> Kernel<T, C> {
         limits.dedup();
         let skin = match (reader, surface) {
             (Some(_), Some(file)) if !file.triangles.is_empty() => {
-                let topology = Topology::new(file.triangles, file.rest.len());
-                let bvh = Bvh::build(&topology, &file.rest);
-                let posed = Posed::new(file.rest.len(), &bvh);
-                let normals: Vec<Normals<T>> =
-                    limits.iter().map(|&limit| Normals::new(file.rest.len(), limit)).collect();
-                Some(Skin {
-                    pick_band: file.pick_band,
-                    normal_area_min: file.normal_area_min,
-                    topology,
-                    bvh,
-                    prev: posed.clone(),
-                    next: posed,
-                    prev_normals: normals.clone(),
-                    next_normals: normals,
-                })
+                Some(Skin::new(file.triangles, &file.rest, file.pick_band, file.normal_area_min, &limits))
             }
             (Some(reader), _) => return Err(KernelError::NoSurface { cloth: cloths[reader].name.clone() }),
             (None, _) => None,
@@ -268,7 +461,15 @@ impl<T: Real, C> Kernel<T, C> {
         let mut layers: Vec<Layer<T, C>> = Vec::with_capacity(cloths.len());
         for cloth in cloths {
             let rig = Rig::new(cloth.rig)?;
+            let ceiling = ceiling_of(
+                &cloth.name,
+                rig.arrays(),
+                cloth.skin_rows.as_ref(),
+                &cloth.sim_rows,
+                cloth.ceiling,
+            )?;
             let state = State::at_rest(&rig);
+            let rig_rows = rig.arrays().backstop_particle.len();
             let pose = Pose::zeros(&rig);
             let mut reads: Vec<Read<T>> = Vec::new();
             let mut inner: Vec<u32> = cloth.sim_rows.iter().map(|r| r.cloth).collect();
@@ -300,6 +501,11 @@ impl<T: Real, C> Kernel<T, C> {
                 next: pose.clone(),
                 start: pose.clone(),
                 end: pose,
+                skin_band: Vec::new(),
+                skin_band_end: Vec::new(),
+                scale: vec![T::ONE; rig_rows],
+                ceiling,
+                ceiling_report: CeilingReport::default(),
                 reads,
                 triangles: cloth.triangles,
             });
@@ -326,19 +532,13 @@ impl<T: Real, C> Kernel<T, C> {
     /// The skin surface's vertices at the start of the next window, to be written (`None` if no cloth reads the
     /// surface). [`Kernel::refit_prev`] must follow.
     pub fn prev_surface_mut(&mut self) -> Option<&mut [[T; 3]]> {
-        self.skin.as_mut().map(|s| {
-            s.prev_normals.iter_mut().for_each(Normals::clear);
-            s.prev.vertices.as_mut_slice()
-        })
+        self.skin.as_mut().map(Skin::prev_mut)
     }
 
     /// The skin surface's vertices at the end of the next window, to be written (`None` if no cloth reads the
     /// surface). [`Kernel::refit_next`] must follow.
     pub fn next_surface_mut(&mut self) -> Option<&mut [[T; 3]]> {
-        self.skin.as_mut().map(|s| {
-            s.next_normals.iter_mut().for_each(Normals::clear);
-            s.next.vertices.as_mut_slice()
-        })
+        self.skin.as_mut().map(Skin::next_mut)
     }
 
     /// The skin surface's vertices at the start of the next window.
@@ -352,30 +552,50 @@ impl<T: Real, C> Kernel<T, C> {
     }
 
     /// Fits the hierarchy to the surface at the window's start, refusing a triangle of exactly no area.
+    /// Every cloth's ceiling is refitted too.
     pub fn refit_prev(&mut self) -> Result<(), KernelError> {
-        match &mut self.skin {
-            Some(skin) => skin.prev.refit(&skin.topology, &skin.bvh).map_err(surface_fault),
-            None => Ok(()),
+        if let Some(skin) = &mut self.skin {
+            skin.prev.refit(&skin.topology, &skin.bvh).map_err(surface_fault)?;
         }
+        for layer in &mut self.layers {
+            if let Some(c) = &mut layer.ceiling {
+                let s = &mut c.surface;
+                s.prev
+                    .refit(&s.topology, &s.bvh)
+                    .map_err(|error| KernelError::Pick { cloth: layer.name.clone(), error })?;
+            }
+        }
+        Ok(())
     }
 
     /// Fits the hierarchy to the surface at the window's end, refusing a triangle of exactly no area. The step picks
     /// on it.
+    /// Every cloth's ceiling is refitted too.
     pub fn refit_next(&mut self) -> Result<(), KernelError> {
-        match &mut self.skin {
-            Some(skin) => skin.next.refit(&skin.topology, &skin.bvh).map_err(surface_fault),
-            None => Ok(()),
+        if let Some(skin) = &mut self.skin {
+            skin.next.refit(&skin.topology, &skin.bvh).map_err(surface_fault)?;
         }
+        for layer in &mut self.layers {
+            if let Some(c) = &mut layer.ceiling {
+                let s = &mut c.surface;
+                s.next
+                    .refit(&s.topology, &s.bvh)
+                    .map_err(|error| KernelError::Pick { cloth: layer.name.clone(), error })?;
+            }
+        }
+        Ok(())
     }
 
     /// Makes the end of the last window the start of the next: every layer's `next` and the surface's become `prev`.
     pub fn advance(&mut self) {
         for layer in &mut self.layers {
             core::mem::swap(&mut layer.prev, &mut layer.next);
+            if let Some(c) = &mut layer.ceiling {
+                c.surface.advance();
+            }
         }
         if let Some(skin) = &mut self.skin {
-            core::mem::swap(&mut skin.prev, &mut skin.next);
-            core::mem::swap(&mut skin.prev_normals, &mut skin.next_normals);
+            skin.advance();
         }
     }
 
@@ -390,76 +610,112 @@ impl<T: Real, C> Kernel<T, C> {
         for i in 0..self.layers.len() {
             let (inner, rest) = self.layers.split_at_mut(i);
             let layer = &mut rest[0];
-            layer.start.clone_from(&layer.prev);
-            layer.end.clone_from(&layer.next);
-            if let (Some(b), Some(skin)) = (&layer.skin_rows, &mut self.skin) {
-                let arrays = layer.sim.rig().arrays();
-                let set = layer.normal_set;
+            let x = &self.before[i];
+            let arrays = layer.sim.rig().arrays();
+            let name = &layer.name;
+            let pick = |error| KernelError::Pick { cloth: name.clone(), error };
+
+            // The bands, picked on the surfaces at the window's end from the particles at its start.
+            layer.skin_band.clear();
+            layer.skin_band_end.clear();
+            if let (Some(b), Some(skin)) = (&layer.skin_rows, &self.skin) {
                 for (k, &row) in b.rows.iter().enumerate() {
-                    let p = self.before[i][arrays.backstop_particle[row as usize] as usize];
-                    let hint = layer.hints[k];
-                    let nearest = surface::band(
-                        &skin.topology,
-                        &skin.bvh,
-                        &skin.next,
-                        p,
-                        skin.pick_band,
-                        b.surface_triangles,
-                        hint,
-                        &mut self.candidates,
-                    );
-                    let Some(face) = nearest else {
-                        return Err(KernelError::NoSurface { cloth: layer.name.clone() });
-                    };
-                    layer.hints[k] = Some(face);
-                    let area = skin.normal_area_min;
-                    let fault = |error| KernelError::Pick { cloth: layer.name.clone(), error };
-                    let standoff = b.standoff[k];
-                    let (point, normal) = surface::blend_plane_kept(
-                        &skin.topology,
-                        &skin.prev.vertices,
-                        &mut skin.prev_normals[set],
-                        &self.candidates,
-                        standoff,
-                        p,
-                        &mut self.walls,
-                        area,
-                    )
-                    .map_err(fault)?;
-                    layer.start.backstop_position[row as usize] = point;
-                    layer.start.backstop_normal[row as usize] = normal;
-                    let (point, normal) = surface::blend_plane_kept(
-                        &skin.topology,
-                        &skin.next.vertices,
-                        &mut skin.next_normals[set],
-                        &self.candidates,
-                        standoff,
-                        p,
-                        &mut self.walls,
-                        area,
-                    )
-                    .map_err(fault)?;
-                    layer.end.backstop_position[row as usize] = point;
-                    layer.end.backstop_normal[row as usize] = normal;
+                    let p = x[arrays.backstop_particle[row as usize] as usize];
+                    skin.band(p, b.surface_triangles, &mut layer.hints[k], &mut self.candidates)
+                        .ok_or_else(|| KernelError::NoSurface { cloth: name.clone() })?;
+                    layer.skin_band.extend_from_slice(&self.candidates);
+                    layer.skin_band_end.push(layer.skin_band.len());
                 }
             }
-            for read in &layer.reads {
-                for (pose, x) in [
-                    (&mut layer.start, &self.before[read.below]),
-                    (&mut layer.end, &inner[read.below].state.x),
-                ] {
-                    for k in 0..read.rows.len() {
-                        let [a, b, c] = read.corners[k].map(|i| x[i as usize]);
-                        let Some((point, normal)) =
-                            triangle_plane(a, b, c, read.weights[k], read.standoff[k])
-                        else {
-                            return Err(KernelError::Surface {
-                                cloth: layer.name.clone(),
-                                below: inner[read.below].name.clone(),
-                            });
+            if let Some(c) = &mut layer.ceiling {
+                c.band.clear();
+                c.band_end.clear();
+                let limit = c.surface.topology.triangles().len() as u32;
+                for (j, &particle) in arrays.ceiling_particle.iter().enumerate() {
+                    c.surface
+                        .band(x[particle as usize], limit, &mut c.hints[j], &mut self.candidates)
+                        .ok_or_else(|| KernelError::NoSurface { cloth: name.clone() })?;
+                    c.band.extend_from_slice(&self.candidates);
+                    c.band_end.push(c.band.len());
+                }
+            }
+
+            // The window's two poses: the start on the surfaces and inner cloths before the window, the end after it.
+            for end in [false, true] {
+                let pose = if end { &mut layer.end } else { &mut layer.start };
+                pose.clone_from(if end { &layer.next } else { &layer.prev });
+                layer.scale.iter_mut().for_each(|s| *s = T::ONE);
+                if let Some(c) = &mut layer.ceiling {
+                    for (j, &particle) in arrays.ceiling_particle.iter().enumerate() {
+                        let p = x[particle as usize];
+                        let (qb, nb) = match c.under[j] {
+                            Under::Skin(k) => {
+                                let Some(skin) = self.skin.as_mut() else {
+                                    return Err(KernelError::NoSurface { cloth: name.clone() });
+                                };
+                                let from = if k == 0 { 0 } else { layer.skin_band_end[k - 1] };
+                                let band = &layer.skin_band[from..layer.skin_band_end[k]];
+                                skin.plane(end, layer.normal_set, band, T::ZERO, p, &mut self.walls)
+                                    .map_err(pick)?
+                            }
+                            Under::Sim(r, k) => {
+                                let read = &layer.reads[r];
+                                let below =
+                                    if end { &inner[read.below].state.x } else { &self.before[read.below] };
+                                plane_on(read, k, below, T::ZERO, name, &inner[read.below].name)?
+                            }
                         };
-                        pose.backstop_position[read.rows[k] as usize] = point;
-                        pose.backstop_normal[read.rows[k] as usize] = normal;
+                        let from = if j == 0 { 0 } else { c.band_end[j - 1] };
+                        let band = &c.band[from..c.band_end[j]];
+                        let (qc, nc) =
+                            c.surface.plane(end, 0, band, T::ZERO, p, &mut self.walls).map_err(pick)?;
+                        let k =
+                            pinch_share(qb, nb, c.under_standoff[j], qc, nc, arrays.ceiling_standoff_m[j]);
+                        c.share[j] = k;
+                        layer.scale[c.row[j] as usize] = k;
+                    }
+                    if end {
+                        layer.ceiling_report = CeilingReport {
+                            pinched: c.share.iter().filter(|&&k| k < T::ONE).count() as u32,
+                            no_room: c.share.iter().filter(|&&k| k <= T::ZERO).count() as u32,
+                        };
+                    }
+                }
+                if let (Some(b), Some(skin)) = (&layer.skin_rows, &mut self.skin) {
+                    for (k, &row) in b.rows.iter().enumerate() {
+                        let p = x[arrays.backstop_particle[row as usize] as usize];
+                        let from = if k == 0 { 0 } else { layer.skin_band_end[k - 1] };
+                        let band = &layer.skin_band[from..layer.skin_band_end[k]];
+                        let standoff = b.standoff[k] * layer.scale[row as usize];
+                        let (point, normal) = skin
+                            .plane(end, layer.normal_set, band, standoff, p, &mut self.walls)
+                            .map_err(pick)?;
+                        pose.backstop_position[row as usize] = point;
+                        pose.backstop_normal[row as usize] = normal;
+                    }
+                }
+                for read in &layer.reads {
+                    let below = if end { &inner[read.below].state.x } else { &self.before[read.below] };
+                    for k in 0..read.rows.len() {
+                        let row = read.rows[k] as usize;
+                        let standoff = read.standoff[k] * layer.scale[row];
+                        let (point, normal) =
+                            plane_on(read, k, below, standoff, name, &inner[read.below].name)?;
+                        pose.backstop_position[row] = point;
+                        pose.backstop_normal[row] = normal;
+                    }
+                }
+                if let Some(c) = &mut layer.ceiling {
+                    for (j, &particle) in arrays.ceiling_particle.iter().enumerate() {
+                        let from = if j == 0 { 0 } else { c.band_end[j - 1] };
+                        let band = &c.band[from..c.band_end[j]];
+                        let standoff = arrays.ceiling_standoff_m[j] * c.share[j];
+                        let (point, normal) = c
+                            .surface
+                            .plane(end, 0, band, standoff, x[particle as usize], &mut self.walls)
+                            .map_err(pick)?;
+                        pose.ceiling_position[j] = point;
+                        pose.ceiling_normal[j] = normal;
                     }
                 }
             }
@@ -467,6 +723,109 @@ impl<T: Real, C> Kernel<T, C> {
         }
         Ok(())
     }
+}
+
+/// The plane of row `k` of `read` on the inner cloth's positions `x`, at `standoff`.
+fn plane_on<T: Real>(
+    read: &Read<T>,
+    k: usize,
+    x: &[[T; 3]],
+    standoff: T,
+    cloth: &str,
+    below: &str,
+) -> Result<([T; 3], [T; 3]), KernelError> {
+    let [a, b, c] = read.corners[k].map(|i| x[i as usize]);
+    triangle_plane(a, b, c, read.weights[k], standoff)
+        .ok_or_else(|| KernelError::Surface { cloth: cloth.to_owned(), below: below.to_owned() })
+}
+
+/// A cloth's ceiling, built: each row's backstop row and its standoff, and the surface. Refuses ceiling rows with no
+/// surface, or a surface whose triangles name a vertex it does not have or one vertex twice.
+fn ceiling_of<T: Real>(
+    name: &str,
+    a: &RigArrays<T>,
+    skin_rows: Option<&SkinRows<T>>,
+    sim_rows: &[SimRead<T>],
+    input: Option<CeilingInput<T>>,
+) -> Result<Option<Ceiling<T>>, KernelError> {
+    if a.ceiling_particle.is_empty() {
+        return Ok(None);
+    }
+    let refuse = |rule, detail: String| KernelError::Rig(RigError { cloth: name.to_owned(), rule, detail });
+    let Some(input) = input.filter(|c| !c.triangles.is_empty()) else {
+        return Err(refuse(
+            RigRule::CeilingSurfaceMissing,
+            format!("{} particles have a ceiling, and its surface has no triangle", a.ceiling_particle.len()),
+        ));
+    };
+    let vertices = input.rest.len();
+    for t in &input.triangles {
+        if let Some(&v) = t.iter().find(|&&v| v as usize >= vertices) {
+            return Err(refuse(
+                RigRule::IndexOutOfRange,
+                format!("ceiling_surface_triangle names vertex {v}, but there are {vertices}"),
+            ));
+        }
+        if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
+            return Err(refuse(
+                RigRule::DegenerateConstraint,
+                "a ceiling surface triangle names one vertex twice".into(),
+            ));
+        }
+    }
+    let mut inner: Vec<u32> = sim_rows.iter().map(|r| r.cloth).collect();
+    inner.sort_unstable();
+    inner.dedup();
+    let (mut row, mut under, mut under_standoff) = (Vec::new(), Vec::new(), Vec::new());
+    // The rig gives every free particle a backstop row when it gives any one, and refuses ceiling rows without a
+    // backstop; a backstop row that is neither a skin row nor a sim row is refused here.
+    for &particle in &a.ceiling_particle {
+        let Some(r) = a.backstop_particle.iter().position(|&b| b == particle) else {
+            return Err(refuse(
+                RigRule::CeilingWithoutBackstop,
+                format!("ceiling particle {particle} has no backstop row"),
+            ));
+        };
+        let skin =
+            skin_rows.and_then(|b| b.rows.iter().position(|&x| x as usize == r).map(|k| (k, b.standoff[k])));
+        let (source, standoff) = match skin {
+            Some((k, s)) => (Under::Skin(k), s),
+            None => {
+                let Some(read) = sim_rows.iter().find(|s| s.row as usize == r) else {
+                    return Err(refuse(
+                        RigRule::CeilingWithoutBackstop,
+                        format!(
+                            "ceiling particle {particle}'s backstop row {r} reads neither the skin nor a cloth"
+                        ),
+                    ));
+                };
+                // The read and the row in it, as `Kernel::new` groups the sim rows.
+                let at = inner.partition_point(|&c| c < read.cloth);
+                let k = sim_rows
+                    .iter()
+                    .filter(|s| s.cloth == read.cloth)
+                    .take_while(|s| s.row as usize != r)
+                    .count();
+                (Under::Sim(at, k), read.standoff)
+            }
+        };
+        row.push(r as u32);
+        under.push(source);
+        under_standoff.push(standoff);
+    }
+    let rows = a.ceiling_particle.len();
+    let count = input.triangles.len() as u32;
+    let surface = Skin::new(input.triangles, &input.rest, input.pick_band, input.normal_area_min, &[count]);
+    Ok(Some(Ceiling {
+        surface,
+        row,
+        under,
+        under_standoff,
+        hints: vec![None; rows],
+        share: vec![T::ONE; rows],
+        band: Vec::new(),
+        band_end: Vec::new(),
+    }))
 }
 
 fn surface_fault(error: SurfaceError) -> KernelError {

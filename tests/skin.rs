@@ -283,6 +283,88 @@ fn a_skin_row_reads_the_band_of_triangles_nearest_on_the_surface_posed_at_the_wi
     assert!(checked >= 20);
 }
 
+/// The pinch rule in f64, written here from its statement apart from the crate: surfaces that face each other
+/// (`nb . nc < 0`) and leave less room along `nb - nc` than both standoffs keep `room / (sb + sc)` of them, clamped to
+/// `[0, 1]`; any other row keeps all of them.
+fn brute_share((qb, nb): (Vec3, Vec3), sb: f32, (qc, nc): (Vec3, Vec3), sc: f32) -> f32 {
+    let d = |v: Vec3| DVec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z));
+    let (qb, nb, qc, nc) = (d(qb), d(nb), d(qc), d(nc));
+    let need = f64::from(sb) + f64::from(sc);
+    let axis = nb - nc;
+    let room = axis.dot(qc - qb) / axis.length();
+    if nb.dot(nc) >= 0.0 || room >= need || need <= 0.0 {
+        return 1.0;
+    }
+    (room / need).clamp(0.0, 1.0) as f32
+}
+
+#[test]
+fn a_ceiling_row_reads_the_band_of_the_layer_over_it_and_shares_the_room_with_the_backstop() {
+    // A shell 1 cm outside the cape fixture's skin surface, every free particle a ceiling row 5 mm inside it: with the
+    // cape's own skin standoffs the two ask for more than the room between the surfaces on most rows (45 of the 49
+    // checked), and the pinch rule shares it.
+    let bytes = with_ceiling("cape.glb", 0.01, 0.005);
+    let file =
+        bevy_drape::export::read(&Gltf::from_slice_without_validation(&bytes).unwrap()).unwrap().unwrap();
+    let surface = file.surface.clone().unwrap();
+    let cloth = &file.cloths[0];
+    let shell = cloth.ceiling.clone().unwrap();
+    // The ceiling picks with the skin surface's band and area.
+    let roof = SkinSurface {
+        position: shell.position,
+        joints: shell.joints,
+        weights: shell.weights,
+        triangles: shell.triangles,
+        ..surface.clone()
+    };
+    let still = [IDENTITY; JOINTS];
+    let mats: [Skinning; JOINTS] = core::array::from_fn(bent);
+    let mut stack = ClothStack::new(file.cloths.clone(), file.surface.clone()).unwrap();
+    let (rest_list, moved_list): ([&[Skinning]; 1], [&[Skinning]; 1]) = ([&still], [&mats]);
+    stack.place(&rest_list, &[JOINTS]).unwrap();
+    let before = stack.layers()[0].state.x.clone();
+    stack.step(&moved_list, &[JOINTS], 8).unwrap();
+    let layer = &stack.layers()[0];
+    let (start, end) = layer.window();
+    let arrays = layer.rig().arrays();
+    let b = cloth.backstop.as_ref().unwrap();
+    let limit = b.surface_triangles as usize;
+    let skin = [pose_surface_by(&surface, &still), pose_surface_by(&surface, &mats)];
+    let over = [pose_surface_by(&roof, &still), pose_surface_by(&roof, &mats)];
+    let (mut checked, mut pinched) = (0, 0);
+    // Every 5th row: the brute force scans every triangle.
+    for j in (0..arrays.ceiling_particle.len()).step_by(5) {
+        let particle = arrays.ceiling_particle[j];
+        let row = arrays.backstop_particle.iter().position(|&p| p == particle).unwrap();
+        let k = b.rows.iter().position(|&r| r as usize == row).unwrap();
+        let (x, sb, sc) = (before[particle as usize], b.standoff[k], arrays.ceiling_standoff_m[j]);
+        for (at, got, which) in [(0, start, "start"), (1, end, "end")] {
+            // Both picked on the surfaces at the window's end, planed on the surfaces at `at`.
+            let plane_b = |s: f32| brute_plane(&surface, &skin[1], &skin[at], x, s, limit).0;
+            let plane_c = |s: f32| brute_plane(&roof, &over[1], &over[at], x, s, roof.triangles.len()).0;
+            let share = brute_share(plane_b(0.0), sb, plane_c(0.0), sc);
+            let want = [plane_b(sb * share), plane_c(sc * share)];
+            let got = [
+                (Vec3::from_array(got.backstop_position[row]), Vec3::from_array(got.backstop_normal[row])),
+                (Vec3::from_array(got.ceiling_position[j]), Vec3::from_array(got.ceiling_normal[j])),
+            ];
+            for (kind, (got, want)) in ["backstop", "ceiling"].into_iter().zip(got.into_iter().zip(want)) {
+                assert!(
+                    got.0.distance(want.0) < PLANE_TOL && got.1.distance(want.1) < PLANE_TOL,
+                    "ceiling row {j} (particle {particle}): the {which} {kind} plane is {got:?}, the brute force has \
+                     {want:?} (share {share})"
+                );
+            }
+            pinched += usize::from(at == 1 && share < 1.0);
+        }
+        checked += 1;
+    }
+    println!("{checked} ceiling rows checked against the brute force, {pinched} of them pinched");
+    assert!(checked >= 20, "only {checked} rows checked");
+    assert!(pinched >= 1, "no row was pinched: the pinch rule went untested");
+    assert!(layer.ceiling_report().pinched > 0);
+}
+
 #[test]
 fn a_surface_triangle_that_has_no_area_in_a_pose_is_refused_by_name() {
     let mut file = fixture("cape.glb");

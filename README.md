@@ -130,8 +130,9 @@ whose radii differ by its length or more), `too_many_cloths` (8), `too_many_laye
 `rows_not_one_per_free_particle`, `colour_ends_invalid`, `backstop_cloth_not_inner`, `backstop_rows_not_partitioned`,
 `cloth_names_no_skin`,
 `extension_required_not_used`, `backstop_surface_missing`, `surface_skin_differs`, `surface_not_read_by_any_cloth`,
-`surface_too_big`, `negative_standoff`, `surface_constant_invalid`, `surface_triangles_invalid`, and the garment bones'
-`spec_version_superseded` (1.0, 2.0, 3.0, 4.0 and 4.1), `bone_stencil_over_limit` (24 particles a stencil),
+`surface_too_big`, `negative_standoff`, `surface_constant_invalid`, `surface_triangles_invalid`, the ceiling's
+`ceiling_on_pinned_particle` and `ceiling_without_backstop` (spec 4.3), `spec_version_superseded` (1.0 to 4.2), and
+the garment bones' `bone_stencil_over_limit` (24 particles a stencil),
 `bone_stencil_malformed` (fewer than 2, its own particle, or padding that is not the spec's),
 `bone_node_not_in_skin`, `bone_node_repeated`, `cloth_skin_over_joint_limit` (256 joints, Bevy's `MAX_JOINTS`). This
 reader adds three of its own: `malformed_extension` (the JSON is not the shape the
@@ -139,7 +140,8 @@ spec gives), `garment_does_not_match_cloth` (the node is not a one-primitive mes
 binding lacks a row for a vertex) and `garment_bone_keyed` (an animation channel targets a garment bone). A pin,
 capsule, sphere or skin-surface vertex weighted to a garment bone is `joint_outside_skin`: those are posed from the
 body. A rig the step cannot run is refused under the step's own `RigRule` name
-(`zero_rest_length`, `tether_anchor_not_pinned`, ...). The log line is
+(`zero_rest_length`, `tether_anchor_not_pinned`, ...); a ceiling with no triangles is `ceiling_surface_missing`,
+refused when the stack is built (`Kernel::new`). The log line is
 
 ```text
 ERROR bevy_drape::gltf: broken.glb: DARKINC_xpbd_cloth is ignored: cloth "garment_0_cape": accessor_type_mismatch: particles.inverseMass: accessor 10 is Scalar of U32, expected Scalar of F32
@@ -148,7 +150,7 @@ ERROR bevy_drape::gltf: broken.glb: DARKINC_xpbd_cloth is ignored: cloth "garmen
 ## The step
 
 - **The step.** Eight substeps of one coloured Gauss-Seidel pass at 480 Hz: predict, distance, bend, tethers, max
-  distance, backstop, capsules, spheres, velocity. [`ClothSim::step_frame`] is one 60 Hz frame; [`ClothSim::step_substeps`]
+  distance, backstop, ceiling, capsules, spheres, velocity. [`ClothSim::step_frame`] is one 60 Hz frame; [`ClothSim::step_substeps`]
   is any whole number of substeps; nothing allocates. The method is XPBD (DOI 10.1145/2994258.2994272) with small steps
   (10.1145/3309486.3340247), long range attachments (10.2312/SCA/SCA12/305-310) and Bergou's quadratic bend
   (10.2312/SGP/SGP06/227-230). A capsule is tapered (spec 4.2, `golem_mcp` issue 241): the hull of a sphere at each end,
@@ -178,6 +180,19 @@ ERROR bevy_drape::gltf: broken.glb: DARKINC_xpbd_cloth is ignored: cloth "garmen
   sleeve that swings into a cape is found wherever it started. A triangle with no area in a pose is refused
   (`ClothError::Pick`), not skipped. The specification is the reference's README (`golem_mcp`, "The plane a skin row
   reads"). A row that reads a cloth below takes the plane over that cloth's triangle, as before.
+- **The ceiling (spec 4.3, `Ladvien/golem_mcp` issue 327).** A skinned layer worn over a simulated cloth (a belt over a
+  dress, boots over trousers) is a surface the cloth stays inside: before 4.3 nothing held the cloth under it, and a
+  dress crossed its belt. The file names, per cloth, the free particles a later skinned layer covers
+  (`ceiling.particle`, each with a backstop row), each one's standoff (`ceiling.standoff`) and that layer's surface
+  (`ceiling.surface`: vertices skinned like the skin surface's, triangles wound **inward**). Each solver frame a
+  ceiling row is picked and planed on that surface exactly as a skin row is on the skin, at its standoff: with the
+  winding reversed the inside of a cuff is a groove, which the groove offset reads as it reads an armpit, so the plane
+  stands the standoff inside the layer and its normal points into the layer's inside. Step 6b puts a particle outside
+  that plane back onto it, after the backstop, so where the two planes still cross the layer worn over the cloth wins.
+  Where the backstop and the ceiling leave a particle less room than their two standoffs, both standoffs are
+  multiplied by `k = clamp(room / (s_b + s_c), 0, 1)` (`kernel::pinch_share`, the reference's `pinch_share` in the same
+  operations), so the two planes meet and the particle rests between the surfaces; `Layer::ceiling_report` counts the
+  rows pinched and those with no room at all. The skinned part of a simulated layer is no ceiling.
 - **One stack, two precisions.** `kernel::Kernel<T, C>` is the stack's step: the skin pick, the reads of an inner
   cloth's triangle at both ends of the window, and the step, over the poses the caller writes into each layer (`prev`,
   `next`) and the two ends of the skin surface. It is generic over `Real` and has no engine in it. `ClothStack` is the
@@ -328,19 +343,39 @@ vertices, 2,916 on proxy triangles) and 0.006 to 0.016 ms for the traveller's ca
 for `Drive` measured the same way. So the bones cost a cape about 0.06 ms more of CPU a frame and save the skirt and
 cape about 0.11 ms. Neither figure counts the GPU: the rewrite also re-uploaded every written mesh each frame, which
 the bones do not, and Bevy's skinning now draws the garment.
-`cargo bench --bench step` prints the step alone for 196 to 3600 particles with every constraint type.
+`cargo bench --bench step` prints the step alone for 196 to 3600 particles with every constraint type, and then the
+stack's step (`Kernel`) on the same patch with every backstop row on a skin surface, without and with a ceiling (spec
+4.3) on every free particle: both surfaces flat grids of 1 cm cells, 3 cm behind and in front of the cloth, written and
+refitted every frame. On `big` (load average about 7), the best of 9 runs of 60 frames, `f64` (golem's evaluator
+solves a lane in `f64`) / `f32`, per 60 Hz frame:
+
+| particles | without a ceiling | with a ceiling on every free particle | the ceiling adds, per ceiling row |
+|---|---|---|---|
+| 196 (182 free) | 0.629 / 0.618 ms | 1.443 / 1.496 ms | 4.47 / 4.82 µs |
+| 384 (360 free) | 1.264 / 1.246 ms | 2.902 / 2.993 ms | 4.55 / 4.85 µs |
+| 1,728 (1,680 free) | 5.890 / 5.830 ms | 13.680 / 14.708 ms | 4.64 / 5.28 µs |
+
+A ceiling row costs about 1.3 skin rows (a skin row is 3.5 µs here, its share of the step included): a pick on the ceiling, and at each end of the window three more
+blended planes (the backstop's and the ceiling's at standoff 0 for the pinch rule, and the ceiling's at its share of
+the standoff); the figure includes posing and refitting a ceiling surface as large as the skin surface. A cloth pays
+it only for the particles a later layer covers (a belt's band of a dress); a cloth with no ceiling runs the same
+operations as before 4.3.
 
 ## Tests
 
 `cargo nextest run` runs:
 
-- `tests/golden.rs`: three golden files from `tests/golden/` (a patch hanging from swaying pins; a patch a capsule and a
-  sphere push through; a patch with tethers, max distance and a backstop at work) through the step. `f64` equals the
-  reference bit for bit (0.0); `f32` stays within 5e-4 m in the first 10 frames and 1e-4 m in the last 60, with the same
-  colliders pushing on every frame (tolerances fixed before the first run, at the top of the file). It also pins each
-  file's sha256 to the one `Ladvien/golem_mcp` wrote.
+- `tests/golden.rs`: four golden files from `tests/golden/` (a patch hanging from swaying pins; a patch a capsule and a
+  sphere push through; a patch with tethers, max distance and a backstop at work; a patch between a body plane and a
+  V-shaped ceiling plate, where the pinch rule shares the room) through the step. `f64` equals the reference bit for bit
+  (0.0); `f32` stays within 5e-4 m in the first 10 frames and 1e-4 m in the last 60, with the same colliders pushing on
+  every frame (tolerances fixed before the first run, at the top of the file). The stack kernel replays each file again
+  from the surfaces it carries (the skin's and the ceiling's, posed), picking every row itself, and makes every plane
+  and position bit for bit. It also pins each file's sha256 to the one `Ladvien/golem_mcp` wrote.
 - `tests/pick.rs`: the two pick goldens (a sleeve swept through a layer of cloth; two non-adjacent triangles a few micrometres apart in distance) and a prefix case, replayed in `f64` bit for bit and in `f32` (same face, plane within tolerance), and the refusal of a surface with a triangle of no area.
-- `tests/rig.rs`: one case for each rule a rig can break.
+- `tests/rig.rs`: one case for each rule a rig can break, and for each the stack refuses when it is built
+  (`ceiling_surface_missing`, a ceiling triangle outside its vertices or naming one twice, a ceiling row whose backstop
+  row reads nothing); a test that the two tables name every rule.
 - `tests/export.rs`: one case for each rule of the file format, by tampering with a fixture; the writer's names.
 - `tests/skin.rs`: the pose layer; a cape held outside a moving skirt only by reading it; and single joints turned one at a time (a shoulder, the spine, each thigh) with the pins, capsule ends, backstop rows (each row's plane against a brute-force nearest triangle over the independently posed surface, written in the test, in `f64`, with the same quantum) and the body-weighted vertices of the garment, drawn through Bevy's own skinning matrices, compared with a linear-blend skin written in the test from the GLB's own `JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices` and node tree, to 1e-4 (a wrong joint or bind matrix fails it).
 - `tests/app.rs`: a fixture loaded on a `MinimalPlugins` app, the skeleton swayed; for every garment bone, Bevy's skinning
