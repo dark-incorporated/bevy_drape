@@ -283,6 +283,21 @@ fn a_skin_row_reads_the_band_of_triangles_nearest_on_the_surface_posed_at_the_wi
     assert!(checked >= 20);
 }
 
+/// The pinch rule in f64, written here from its statement apart from the crate: surfaces that face each other
+/// (`nb . nc < 0`) and leave less room along `nb - nc` than both standoffs keep `room / (sb + sc)` of them, clamped to
+/// `[0, 1]`; any other row keeps all of them.
+fn brute_share((qb, nb): (Vec3, Vec3), sb: f32, (qc, nc): (Vec3, Vec3), sc: f32) -> f32 {
+    let d = |v: Vec3| DVec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z));
+    let (qb, nb, qc, nc) = (d(qb), d(nb), d(qc), d(nc));
+    let need = f64::from(sb) + f64::from(sc);
+    let axis = nb - nc;
+    let room = axis.dot(qc - qb) / axis.length();
+    if nb.dot(nc) >= 0.0 || room >= need || need <= 0.0 {
+        return 1.0;
+    }
+    (room / need).clamp(0.0, 1.0) as f32
+}
+
 #[test]
 fn a_surface_triangle_that_has_no_area_in_a_pose_is_refused_by_name() {
     let mut file = fixture("cape.glb");

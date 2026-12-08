@@ -14,13 +14,6 @@ fn read_bytes(bytes: &[u8]) -> Result<Option<export::ClothFile>, export::ExportE
     export::read(&Gltf::from_slice_without_validation(bytes).unwrap())
 }
 
-/// The byte offset of an accessor's first element in the BIN chunk.
-fn offset_of(json: &Value, accessor: usize) -> usize {
-    let a = &json["accessors"][accessor];
-    let view = &json["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
-    view["byteOffset"].as_u64().unwrap_or(0) as usize + a["byteOffset"].as_u64().unwrap_or(0) as usize
-}
-
 /// A fixture with `edit` applied to its JSON and BIN chunk, given the accessor index of `path` in cloth `cloth`.
 fn broken(
     name: &str,
@@ -28,8 +21,17 @@ fn broken(
     path: &str,
     edit: impl FnOnce(&mut Value, &mut Vec<u8>, usize),
 ) -> Vec<u8> {
-    let bytes = std::fs::read(fixtures().join(name)).unwrap();
-    let (mut json, mut bin) = glb_parts(&bytes);
+    broken_bytes(&std::fs::read(fixtures().join(name)).unwrap(), cloth_index, path, edit)
+}
+
+/// [`broken`] on a file's bytes.
+fn broken_bytes(
+    bytes: &[u8],
+    cloth_index: usize,
+    path: &str,
+    edit: impl FnOnce(&mut Value, &mut Vec<u8>, usize),
+) -> Vec<u8> {
+    let (mut json, mut bin) = glb_parts(bytes);
     let mut node = &json["extensions"]["DARKINC_xpbd_cloth"]["cloths"][cloth_index];
     for key in path.split('.') {
         node = &node[key];
@@ -635,6 +637,10 @@ fn a_refusal_names_the_cloth_and_the_field() {
     assert_eq!(rule, ExportRule::AccessorTypeMismatch);
     assert!(text.contains("garment_0_cape") && text.contains("constraints.tether.maxLength"), "{text}");
 }
+
+/// How far outside the skin surface the ceiling of [`with_ceiling`] lies, and each row's standoff, file units.
+const CEILING_OFFSET: f32 = 0.03;
+const CEILING_STANDOFF: f32 = 0.005;
 
 #[test]
 fn every_rule_name_is_the_writers() {

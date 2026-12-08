@@ -5,24 +5,29 @@ that made them. Nothing here is hand-edited.
 
 | File | Bytes | sha256 | Outfit | Cloths (particles, garment bones) |
 |---|---|---|---|---|
-| `cape.glb` | 737,372 | `f592a9c208af66d10c502ac7bcac6f4f046d51eb72c009f3b3dcb364bc2f7889` | cape | `garment_0_cape` (317, 79); the cloth skin has 101 joints |
-| `skirt_cape.glb` | 1,418,560 | `0ad658846dea274d1df569285337a77f8d06268f223caf86c99c8888d36b421e` | skirt, then cape | `garment_0_skirt` (392, 112), `garment_1_cape` (204, 51); the cape's backstop reads 23 rows of the skirt; the cloth skin has 185 joints |
-| `traveller.glb` | 1,816,516 | `4e9311848030a8cd78164274d2d1b6e391ef361052ef733b402aad21e1b816d5` | top, jacket, cape | `garment_2_cape` (204, 51); the top and the jacket are skinned, so the cape's skin surface is the body, the top and the jacket; the cloth skin has 73 joints |
+| `cape.glb` | 737,372 | `2771cac3cd5cfd21dc19d2b3441ff3ba8bbec915948e5db44149cd77dcf73fe2` | cape | `garment_0_cape` (317, 79); the cloth skin has 101 joints |
+| `skirt_cape.glb` | 1,418,560 | `413f4d33b4103dd571b5fa16a0a0b100413771e838b180b29948d8352f621f51` | skirt, then cape | `garment_0_skirt` (392, 112), `garment_1_cape` (204, 51); the cape's backstop reads 23 rows of the skirt; the cloth skin has 185 joints |
+| `traveller.glb` | 1,816,516 | `f755b56c143d8c891d0bc3e60c279fb60e3077cb42dd3bb9d933e6dc793094f7` | top, jacket, cape | `garment_2_cape` (204, 51); the top and the jacket are skinned, so the cape's skin surface is the body, the top and the jacket; the cloth skin has 73 joints |
 
 Most of each file is the skin surface (the body, and the skinned layers below a cloth, once) and one 181,178-byte PNG (the cotton base colour), which is how golem writes it.
 
 ## Provenance
 
-- **Writer:** `Ladvien/golem_mcp` at `b572b605` (branch `fix/groove-plane-321`, issue #321): spec version 4.1, whose
-  skin rows' planes stand the standoff off a groove's walls, a wall's share of the offset fading from 75 to 90 degrees
-  off the row's normal; the draft's standoffs and settled state are that rule's. Regenerated at that commit, the three
-  files are byte for byte the ones `9c64b25` (the same rule without the fade) wrote. The cloth step was solved through
-  `golem_drape` built against this crate's `fix/groove-plane` branch. Spec 4.0
+- **Writer:** `Ladvien/golem_mcp` at `df9f1adb` (branch `feat/outer-ceiling`, issue #327): spec version 4.3, which adds
+  the ceiling (`ceiling.*`: the free particles a later skinned layer covers, and that layer's surface wound inward). None
+  of these outfits has a skinned layer over its cloth, so none carries a ceiling, and each file is byte for byte the
+  4.1 file `b572b605` wrote but for its `specVersion` (the JSON's other values and the BIN chunk compared equal). No
+  outfit golem ships gives `regular_male` a ceiling row at that commit (a belt over a dress, the townsfolk's dress, belt
+  and scarf, the traveller with gloves, a skirt or a dress with boots, a cape with a scarf were drafted: none has one), so
+  the tests that need a ceiling add one to `cape.glb` in memory (`tests/common/mod.rs`, `with_ceiling`). The cloth step
+  was solved through `golem_drape` built against this crate's `feat/ceiling` branch (`a215d55`). Spec 4.1
+  (`b572b605`, issue #321) stands a skin row's plane the standoff off a groove's walls, a wall's share of the offset
+  fading from 75 to 90 degrees off the row's normal; the draft's standoffs and settled state are that rule's. Spec 4.0
   (`ac3d4ae`, issue #275) added the garment bones (`bones`: each bone's node, its particle, and a stencil of up to 24
   particles with their offsets at the draft), and every simulated garment's mesh is skinned to one cloth skin: the
   body's 22 joints, then each cloth's `gb_` bones in layer order. The skin surface is held once (the root `surface`
   block, with `pickBand`) and each cloth names how many of its first triangles it reads
-  (`backstop.skin.surfaceTriangles`). The reader refuses 4.0 and older by name (`spec_version_superseded`). If the
+  (`backstop.skin.surfaceTriangles`). The reader refuses 4.1 and older by name (`spec_version_superseded`). If the
   merged writer differs from that commit, regenerate and replace the sha256 values above.
 - **Body:** the evaluator's `regular_male`, put in a GLB by `write_body_glb` of golem's `tests/test_dressing.py`: scaled by
   0.55, turned 30 degrees about the vertical, Y up, 22 joints. The fixtures' gravity is therefore `(0, -5.3955, 0)`
