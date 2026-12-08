@@ -122,7 +122,8 @@ is refused.
 
 A malformed extension is refused whole and by the writer's own rule names (`RULE_*` in `golem_mcp`'s
 `cloth_export.py`): `too_many_particles` (2048 a cloth), `too_many_particles_in_character` (4096), `too_many_distance_constraints`
-(16384), `too_many_bend_stencils` (8192), `too_many_capsules` (32), `too_many_cloths` (8), `too_many_layers_below` (4),
+(16384), `too_many_bend_stencils` (8192), `too_many_capsules` (32), `capsule_end_sphere_inside_other` (a capsule
+whose radii differ by its length or more), `too_many_cloths` (8), `too_many_layers_below` (4),
 `skinning_matrix_not_unit_scale`, `joint_outside_skin`, `index_outside_its_array`, `negative_rest_length`,
 `negative_inverse_mass`, `non_finite`, `missing_accessor`, `accessor_type_mismatch`, `accessor_not_in_the_glb_chunk`,
 `accessor_is_sparse_or_strided`, `unknown_spec_version`, `solver_is_not_the_reference_step`, `rows_disagree`,
@@ -130,7 +131,7 @@ A malformed extension is refused whole and by the writer's own rule names (`RULE
 `cloth_names_no_skin`,
 `extension_required_not_used`, `backstop_surface_missing`, `surface_skin_differs`, `surface_not_read_by_any_cloth`,
 `surface_too_big`, `negative_standoff`, `surface_constant_invalid`, `surface_triangles_invalid`, and the garment bones'
-`spec_version_superseded` (1.0, 2.0 and 3.0), `bone_stencil_over_limit` (24 particles a stencil),
+`spec_version_superseded` (1.0, 2.0, 3.0, 4.0 and 4.1), `bone_stencil_over_limit` (24 particles a stencil),
 `bone_stencil_malformed` (fewer than 2, its own particle, or padding that is not the spec's),
 `bone_node_not_in_skin`, `bone_node_repeated`, `cloth_skin_over_joint_limit` (256 joints, Bevy's `MAX_JOINTS`). This
 reader adds three of its own: `malformed_extension` (the JSON is not the shape the
@@ -150,7 +151,10 @@ ERROR bevy_drape::gltf: broken.glb: DARKINC_xpbd_cloth is ignored: cloth "garmen
   distance, backstop, capsules, spheres, velocity. [`ClothSim::step_frame`] is one 60 Hz frame; [`ClothSim::step_substeps`]
   is any whole number of substeps; nothing allocates. The method is XPBD (DOI 10.1145/2994258.2994272) with small steps
   (10.1145/3309486.3340247), long range attachments (10.2312/SCA/SCA12/305-310) and Bergou's quadratic bend
-  (10.2312/SGP/SGP06/227-230).
+  (10.2312/SGP/SGP06/227-230). A capsule is tapered (spec 4.2, `golem_mcp` issue 241): the hull of a sphere at each end,
+  each its own radius (`radiusA`, `radiusB`), an edge of a sphere-mesh (Thiery, Guy and Boubekeur,
+  10.1145/2508363.2508384); golem fits a hand as four of them, the fingers' and the thumb's, where round capsules
+  stood 25 to 63 mm off the palm. Equal radii make a round capsule, to the bit.
 - **`f32` and `f64`.** The step is generic over [`Real`]. The game runs `f32`; `f64` is the reference's own precision.
 - **Bit for bit.** In `f64` the step gives the Python reference's bits. That is possible because the step uses only
   `+ - * /` and `sqrt` (no `mul_add`, no trigonometry, no `exp`), writes every sum left to right, and solves the

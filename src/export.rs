@@ -24,12 +24,13 @@ use std::collections::HashMap;
 /// The extension's name.
 pub const EXTENSION: &str = "DARKINC_xpbd_cloth";
 /// The only `specVersion` this reads.
-pub const SPEC_VERSION: &str = "4.1";
+pub const SPEC_VERSION: &str = "4.2";
 /// The versions an earlier golem wrote, refused as [`ExportRule::SpecVersionSuperseded`]: `dress_character` writes the
-/// file again in [`SPEC_VERSION`]. 4.0 put a skin row's plane at the mean of its candidates' planes, ignoring the
-/// groove they make (`Ladvien/golem_mcp` issue 321: in an armpit the plane stood up to 2.8 standoffs off the skin), 3.0
-/// had no garment bones, 2.0 gave each skin row one triangle fixed at the draft, 1.0 a blended normal per row.
-pub const SUPERSEDED_SPEC_VERSIONS: [&str; 4] = ["1.0", "2.0", "3.0", "4.0"];
+/// file again in [`SPEC_VERSION`]. 4.1 gave a capsule one radius, where 4.2 gives each end its own (a tapered capsule:
+/// `Ladvien/golem_mcp` issue 241, the hand), 4.0 put a skin row's plane at the mean of its candidates' planes, ignoring
+/// the groove they make (`Ladvien/golem_mcp` issue 321: in an armpit the plane stood up to 2.8 standoffs off the skin),
+/// 3.0 had no garment bones, 2.0 gave each skin row one triangle fixed at the draft, 1.0 a blended normal per row.
+pub const SUPERSEDED_SPEC_VERSIONS: [&str; 5] = ["1.0", "2.0", "3.0", "4.0", "4.1"];
 /// Substeps a second the file's step runs at: 8 substeps of 1/480 s a 60 Hz frame.
 pub const SUBSTEP_HZ: u64 = 480;
 /// Substeps in a frame the file names.
@@ -79,6 +80,8 @@ pub enum ExportRule {
     TooManyBendStencils,
     /// More than [`MAX_CAPSULES_PER_CLOTH`] capsules.
     TooManyCapsules,
+    /// A capsule whose radii differ by its length or more: one end sphere holds the other, and there is no cone.
+    CapsuleEndInsideOther,
     /// More than [`MAX_CLOTHS_PER_FILE`] cloths.
     TooManyCloths,
     /// A backstop reads more than [`MAX_LAYERS_BELOW_CLOTH`] cloths.
@@ -167,6 +170,7 @@ impl ExportRule {
             Self::TooManyDistanceConstraints => "too_many_distance_constraints",
             Self::TooManyBendStencils => "too_many_bend_stencils",
             Self::TooManyCapsules => "too_many_capsules",
+            Self::CapsuleEndInsideOther => "capsule_end_sphere_inside_other",
             Self::TooManyCloths => "too_many_cloths",
             Self::TooManyLayersBelow => "too_many_layers_below",
             Self::SkinningMatrixNotUnitScale => "skinning_matrix_not_unit_scale",
@@ -953,27 +957,31 @@ fn read_cloth(
         }
     }
     let mut capsules = Vec::new();
-    let mut capsule_radius_m = Vec::new();
+    let mut capsule_radius_a_m = Vec::new();
+    let mut capsule_radius_b_m = Vec::new();
     if group_present(
         &reader,
         &[
             "colliders.capsules.joint",
             "colliders.capsules.a",
             "colliders.capsules.b",
-            "colliders.capsules.radius",
+            "colliders.capsules.radiusA",
+            "colliders.capsules.radiusB",
         ],
     )? {
         let joint = reader.scalars::<u16>("colliders.capsules.joint")?;
         let a = reader.rows::<f32, 3>("colliders.capsules.a")?;
         let b = reader.rows::<f32, 3>("colliders.capsules.b")?;
-        capsule_radius_m = reader.scalars::<f32>("colliders.capsules.radius")?;
+        capsule_radius_a_m = reader.scalars::<f32>("colliders.capsules.radiusA")?;
+        capsule_radius_b_m = reader.scalars::<f32>("colliders.capsules.radiusB")?;
         disagree(
             name,
             &[
                 ("colliders.capsules.joint", joint.len()),
                 ("colliders.capsules.a", a.len()),
                 ("colliders.capsules.b", b.len()),
-                ("colliders.capsules.radius", capsule_radius_m.len()),
+                ("colliders.capsules.radiusA", capsule_radius_a_m.len()),
+                ("colliders.capsules.radiusB", capsule_radius_b_m.len()),
             ],
         )?;
         capsules = (0..joint.len()).map(|i| CapsuleSkin { joint: joint[i], a: a[i], b: b[i] }).collect();
@@ -1023,7 +1031,8 @@ fn read_cloth(
         ("constraints.bend.compliance", bend_compliance.clone()),
         ("maxDistance.radius", max_distance_m.clone()),
         ("backstop.offset", backstop_offset_m.clone()),
-        ("colliders.capsules.radius", capsule_radius_m.clone()),
+        ("colliders.capsules.radiusA", capsule_radius_a_m.clone()),
+        ("colliders.capsules.radiusB", capsule_radius_b_m.clone()),
         ("colliders.spheres.radius", sphere_radius_m.clone()),
     ] {
         finite(name, field, values)?;
@@ -1136,6 +1145,21 @@ fn read_cloth(
             ExportRule::TooManyCapsules,
             format!("{} capsules, at most {MAX_CAPSULES_PER_CLOTH}", capsules.len()),
         ));
+    }
+    // A tapered capsule is the cone tangent to its end spheres; where one holds the other there is none. Read in `f64`
+    // from the file's `f32`, as the writer checks the values it writes; the radii and ends are finite (checked above).
+    for (c, capsule) in capsules.iter().enumerate() {
+        let length = (0..3).map(|k| (capsule.b[k] as f64 - capsule.a[k] as f64).powi(2)).sum::<f64>().sqrt();
+        let dr = (capsule_radius_a_m[c] as f64 - capsule_radius_b_m[c] as f64).abs();
+        if dr >= length {
+            return Err(refuse(
+                name,
+                ExportRule::CapsuleEndInsideOther,
+                format!(
+                    "capsule {c}'s radii differ by {dr} m, its length is {length} m: one end sphere holds the other"
+                ),
+            ));
+        }
     }
     if inverse_mass.iter().any(|&w| w < 0.0) {
         return Err(refuse(name, ExportRule::NegativeInverseMass, "an inverse mass is below 0"));
@@ -1283,7 +1307,8 @@ fn read_cloth(
         max_distance_m,
         backstop_particle,
         backstop_offset_m,
-        capsule_radius_m,
+        capsule_radius_a_m,
+        capsule_radius_b_m,
         sphere_radius_m,
     };
     let cloth = FileCloth {

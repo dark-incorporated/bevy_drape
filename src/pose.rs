@@ -81,8 +81,8 @@ impl<T: Real> Pose<T> {
             target: row(a.rest.len()),
             backstop_position: row(a.backstop_particle.len()),
             backstop_normal: row(a.backstop_particle.len()),
-            capsule_a: row(a.capsule_radius_m.len()),
-            capsule_b: row(a.capsule_radius_m.len()),
+            capsule_a: row(a.capsule_radius_a_m.len()),
+            capsule_b: row(a.capsule_radius_a_m.len()),
             sphere_centre: row(a.sphere_radius_m.len()),
         }
     }
@@ -94,8 +94,8 @@ impl<T: Real> Pose<T> {
             ("target", self.target.len(), a.rest.len()),
             ("backstop_position", self.backstop_position.len(), a.backstop_particle.len()),
             ("backstop_normal", self.backstop_normal.len(), a.backstop_particle.len()),
-            ("capsule_a", self.capsule_a.len(), a.capsule_radius_m.len()),
-            ("capsule_b", self.capsule_b.len(), a.capsule_radius_m.len()),
+            ("capsule_a", self.capsule_a.len(), a.capsule_radius_a_m.len()),
+            ("capsule_b", self.capsule_b.len(), a.capsule_radius_a_m.len()),
             ("sphere_centre", self.sphere_centre.len(), a.sphere_radius_m.len()),
         ] {
             if len != expected {

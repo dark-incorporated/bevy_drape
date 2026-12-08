@@ -211,7 +211,8 @@ fn build(columns: usize, rows: usize, scenario: Scenario) -> Case {
         max_distance_m: vec![MAX_DISTANCE_M; free.len()],
         backstop_particle: free.clone(),
         backstop_offset_m: vec![0.0; free.len()],
-        capsule_radius_m: vec![CAPSULE_RADIUS_M; capsules],
+        capsule_radius_a_m: vec![CAPSULE_RADIUS_M; capsules],
+        capsule_radius_b_m: vec![CAPSULE_RADIUS_M; capsules],
         sphere_radius_m: vec![],
     };
 

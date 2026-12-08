@@ -168,7 +168,7 @@ impl<T: Real> ClothSim<T> {
         }
         let pose = Pose::zeros(&rig);
         let report = FrameReport {
-            capsule_pushes: vec![0; a.capsule_radius_m.len()],
+            capsule_pushes: vec![0; a.capsule_radius_a_m.len()],
             sphere_pushes: vec![0; a.sphere_radius_m.len()],
             ..FrameReport::default()
         };
@@ -332,13 +332,18 @@ impl<T: Real> ClothSim<T> {
             }
         }
 
-        // 7. Capsules in listed order, then spheres. A particle outside the capsule's box is not pushed by the
-        // exact test either, so it is skipped (`capsule_box`).
-        for (c, &radius) in a.capsule_radius_m.iter().enumerate() {
+        // 7. Capsules in listed order, then spheres. A capsule is tapered: the hull of a sphere of radius `ra` at
+        // `a` and one of `rb` at `b` (a sphere-mesh edge, Thiery, Guy and Boubekeur, 10.1145/2508363.2508384); equal
+        // radii make `slope` exactly 0 and this a round capsule. A particle outside the capsule's box is not pushed
+        // by the exact test either, so it is skipped (`capsule_box`).
+        for c in 0..a.capsule_radius_a_m.len() {
+            let (ra, rb) = (a.capsule_radius_a_m[c], a.capsule_radius_b_m[c]);
             let (ca, cb) = (pose.capsule_a[c], pose.capsule_b[c]);
             let ab = sub(cb, ca);
             let ab2 = dot(ab, ab);
-            let (low, high) = capsule_box(ca, cb, radius);
+            let dr = ra - rb;
+            let slope = dr / (ab2 * (ab2 - dr * dr)).sqrt();
+            let (low, high) = capsule_box(ca, cb, if rb > ra { rb } else { ra });
             let mut pushes = 0;
             for i in 0..p.len() {
                 let at = p[i];
@@ -346,12 +351,18 @@ impl<T: Real> ClothSim<T> {
                     || (at[1] < low[1] || at[1] > high[1])
                     || (at[2] < low[2] || at[2] > high[2]);
                 if w[i] > T::ZERO && !outside {
-                    let along = dot(sub(at, ca), ab) / ab2;
+                    let ap = sub(at, ca);
+                    let apab = dot(ap, ab);
+                    let along = apab / ab2;
+                    let off2 = dot(ap, ap) - along * apab;
+                    // max(off2, 0), with a NaN left as it is.
+                    let off = (if off2 < T::ZERO { T::ZERO } else { off2 }).sqrt();
+                    let along = along - off * slope;
                     // min(max(along, 0), 1), with a NaN (a capsule of no length) left as it is.
                     let along = if along < T::ZERO { T::ZERO } else { along };
                     let along = if along > T::ONE { T::ONE } else { along };
                     let q = [ca[0] + ab[0] * along, ca[1] + ab[1] * along, ca[2] + ab[2] * along];
-                    pushes += push_out(&mut p[i], q, radius);
+                    pushes += push_out(&mut p[i], q, ra + along * (rb - ra));
                 }
             }
             report.capsule_pushes[c] += pushes;
@@ -399,9 +410,10 @@ fn push_out<T: Real>(p: &mut [T; 3], nearest: [T; 3], radius: T) -> u32 {
 /// of roundings) and far less in `f64`. This is 200 times that, so the box never cuts off a particle the test pushes.
 const CAPSULE_BOX_SLACK: f64 = 1.0e-4;
 
-/// The box round the capsule from `a` to `b` of `radius`, as its lowest and highest corners: a particle outside it is
-/// farther from the segment than `radius` on one axis alone, so the capsule test does not push it. A capsule with a NaN
-/// gives a box that skips nothing the test would push: the test pushes nothing with a NaN.
+/// The box round the capsule from `a` to `b` of `radius` (a tapered capsule's larger), as its lowest and highest
+/// corners: a particle outside it is farther from the segment than `radius` on one axis alone, so the capsule test
+/// does not push it. A capsule with a NaN gives a box that skips nothing the test would push: the test pushes nothing
+/// with a NaN.
 #[inline(always)]
 fn capsule_box<T: Real>(a: [T; 3], b: [T; 3], radius: T) -> ([T; 3], [T; 3]) {
     let mut size = T::ZERO;
