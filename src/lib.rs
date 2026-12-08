@@ -42,6 +42,8 @@
 //!     max_distance_m: vec![],
 //!     backstop_particle: vec![],
 //!     backstop_offset_m: vec![],
+//!     ceiling_particle: vec![],
+//!     ceiling_standoff_m: vec![],
 //!     capsule_radius_m: vec![],
 //!     sphere_radius_m: vec![],
 //! })?;
