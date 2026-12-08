@@ -300,9 +300,9 @@ fn brute_share((qb, nb): (Vec3, Vec3), sb: f32, (qc, nc): (Vec3, Vec3), sc: f32)
 
 #[test]
 fn a_ceiling_row_reads_the_band_of_the_layer_over_it_and_shares_the_room_with_the_backstop() {
-    // A shell 1 cm outside the cape fixture's skin surface, every free particle a ceiling row 5 mm inside it: the cape's
-    // skin rows stand 5.5 mm off the skin, so the two standoffs ask for more than the 1 cm between the surfaces and the
-    // pinch rule shares the room (about 0.95 of each where the body is flat, other shares where it folds).
+    // A shell 1 cm outside the cape fixture's skin surface, every free particle a ceiling row 5 mm inside it: with the
+    // cape's own skin standoffs the two ask for more than the room between the surfaces on most rows (45 of the 49
+    // checked), and the pinch rule shares it.
     let bytes = with_ceiling("cape.glb", 0.01, 0.005);
     let file =
         bevy_drape::export::read(&Gltf::from_slice_without_validation(&bytes).unwrap()).unwrap().unwrap();

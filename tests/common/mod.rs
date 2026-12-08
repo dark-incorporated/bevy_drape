@@ -188,19 +188,17 @@ pub fn with_ceiling(name: &str, offset: f32, standoff: f32) -> Vec<u8> {
     let (mut json, mut bin) = glb_parts(&bytes);
     let surface = json["extensions"]["DARKINC_xpbd_cloth"]["surface"].clone();
     let index = |key: &str| surface[key].as_u64().unwrap() as usize;
-    let f32s =
-        |b: &[u8]| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
-    let u32s =
-        |b: &[u8]| b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+    let f32s = |b: &[u8]| b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect::<Vec<_>>();
+    let u32s = |b: &[u8]| b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect::<Vec<_>>();
     let position = f32s(accessor_bytes(&json, &bin, index("position"), 12));
-    let triangles = u32s(accessor_bytes(&json, &bin, index("triangles"), 12));
+    let triangles = u32s(accessor_bytes(&json, &bin, index("triangles"), 12)).as_chunks::<3>().0.to_vec();
     let joints = accessor_bytes(&json, &bin, index("joints"), 8).to_vec();
     let weights = accessor_bytes(&json, &bin, index("weights"), 16).to_vec();
     let vertices = position.len() / 3;
 
     let at = |v: u32| core::array::from_fn::<f64, 3, _>(|k| f64::from(position[3 * v as usize + k]));
     let mut normal = vec![[0.0_f64; 3]; vertices];
-    for t in triangles.chunks_exact(3) {
+    for t in &triangles {
         let (a, b, c) = (at(t[0]), at(t[1]), at(t[2]));
         let (e, f) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
         let n = [e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0]];
@@ -217,7 +215,7 @@ pub fn with_ceiling(name: &str, offset: f32, standoff: f32) -> Vec<u8> {
         }
     }
     let inward: Vec<u8> =
-        triangles.chunks_exact(3).flat_map(|t| [t[0], t[2], t[1]]).flat_map(u32::to_le_bytes).collect();
+        triangles.iter().flat_map(|t| [t[0], t[2], t[1]]).flat_map(u32::to_le_bytes).collect();
 
     let mass = cloth(&mut json)["particles"]["inverseMass"].as_u64().unwrap() as usize;
     let inverse_mass = f32s(accessor_bytes(&json, &bin, mass, 4));
@@ -232,7 +230,7 @@ pub fn with_ceiling(name: &str, offset: f32, standoff: f32) -> Vec<u8> {
             "position": push_accessor(&mut json, &mut bin, &shell, vertices, FLOAT, "VEC3"),
             "joints": push_accessor(&mut json, &mut bin, &joints, vertices, UNSIGNED_SHORT, "VEC4"),
             "weights": push_accessor(&mut json, &mut bin, &weights, vertices, FLOAT, "VEC4"),
-            "triangles": push_accessor(&mut json, &mut bin, &inward, triangles.len() / 3, UNSIGNED_INT, "VEC3"),
+            "triangles": push_accessor(&mut json, &mut bin, &inward, triangles.len(), UNSIGNED_INT, "VEC3"),
         },
     });
     cloth(&mut json)["ceiling"] = ceiling;
