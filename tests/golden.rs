@@ -68,9 +68,9 @@ use sha2::{Digest, Sha256};
 /// golem's own ceiling test uses; the step no longer gains energy on a short hanging tube (`tests/tube.rs`).
 const GOLDENS: [(&str, &str); 4] = [
     ("hanging_swing", "b880d0b93d322c3725b18620233317d38b71dd0ff9f3fc2fb1ddc264397f1398"),
-    ("capsule_push", "89234086b9d44ceda8799cd1cf34dc8ffc6320f9866f8c87fca5c7fe55d266ea"),
-    ("tether_max_distance_backstop", "2f4fb36f702193b6d0decb13f3638263504ac84d40c0cbbe39dcc31ef02aba3a"),
-    ("ceiling_groove", "d9165a13069056a21517be2fdc5ec3e8bd82cdaadf7be27e120bd10d48809703"),
+    ("capsule_push", "411e24a0fa59be6845b65c85ff529a05e05095dd0c2aab6e29216a5f51bd4110"),
+    ("tether_max_distance_backstop", "18ff473b951643862e1c2eea0072398774e72750383bb0c9115c98446ba75661"),
+    ("ceiling_groove", "fa769878972dae449978304c98106a0155838609d7a7431480db201b9a86cd8d"),
 ];
 
 /// The most a particle's position may differ from the reference in the last [`SETTLED_FRAMES`] frames, in metres.
