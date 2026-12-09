@@ -42,7 +42,7 @@ impl ClothFaults {
         self.0.lock().map(|faults| faults.clone()).unwrap_or_default()
     }
 
-    fn push(&self, fault: ClothFault) {
+    pub(crate) fn push(&self, fault: ClothFault) {
         if let Ok(mut faults) = self.0.lock() {
             faults.push(fault);
         }

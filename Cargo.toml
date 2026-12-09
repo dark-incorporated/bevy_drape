@@ -102,6 +102,10 @@ name = "app"
 required-features = ["bevy"]
 
 [[test]]
+name = "helpers"
+required-features = ["bevy"]
+
+[[test]]
 name = "export"
 required-features = ["bevy"]
 

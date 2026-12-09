@@ -68,6 +68,8 @@ pub mod export;
 mod gltf;
 #[cfg(feature = "bevy")]
 mod golem;
+#[cfg(feature = "bevy")]
+pub mod helpers;
 pub mod kernel;
 mod pose;
 mod real;
@@ -86,6 +88,11 @@ pub use bones::GarmentBones;
 pub use gltf::{ClothFault, ClothFaults, ClothGltfHandler};
 #[cfg(feature = "bevy")]
 pub use golem::{ATTRIBUTE_GOLEM_HM08, GolemAttributes};
+#[cfg(feature = "bevy")]
+pub use helpers::{
+    HelperBone, HelperBonesPlugin, HelperCharacter, HelperError, HelperFile, HelperNode, HelperRejected,
+    HelperRule, HelperRuntime, HelperSystems, helper_global,
+};
 pub use kernel::{Kernel, KernelError};
 pub use pose::{Pose, PoseError, triangle_plane};
 pub use real::Real;
