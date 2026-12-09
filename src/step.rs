@@ -31,7 +31,14 @@
 //! 6. **backstop**: a particle behind the offset plane is pushed to it along the normal;
 //!    6b. **ceiling**: a particle outside its ceiling's plane (a skinned layer worn over the cloth) goes back onto it;
 //! 7. **capsules**, then **spheres**, in listed order: a free particle inside one is pushed out to its surface;
-//! 8. **velocity**: `v = ((p - x) / dt) (1 - damping dt)`, and `x = p`.
+//! 8. **velocity**: `v = ((q - x) / dt) (1 - damping dt)`, and `x = p`, where `q` is `p` less, for each one-sided
+//!    projection of 6 to 7 that moved the particle (a *contact*: the backstop, the ceiling, a capsule or a sphere; not a
+//!    tether or a max distance), in the order they ran, the part of the particle's move over the substep relative to the
+//!    surface it was pushed onto that the contact does not allow. Normal: all of it (restitution 0). Tangent, the slip
+//!    `w`: Coulomb friction (Macklin et al., DOI 10.1145/2601097.2601152; Müller et al., DOI 10.1016/j.jvcir.2007.01.005)
+//!    removes `w min(1, mu d / |w|)`, `d` being the normal correction the projection made and `mu`
+//!    [`CONTACT_FRICTION`]. A projection otherwise returns as speed, and a particle wedged between two surfaces is thrown
+//!    from one to the other (golem_mcp issue 401).
 //!
 //! The tethers come after the distance and bend constraints and before the colliders, which must win: a
 //! particle inside the body is worse than one past its tether (the reference's revision log has the
@@ -44,13 +51,15 @@ use crate::rig::Rig;
 use crate::{SUBSTEP_S, SUBSTEPS_PER_FRAME};
 use core::fmt;
 
-/// Static friction of cloth on a contact's surface, as a multiple of the normal correction (see the module docs).
-/// EXPERIMENT value, to be set from the corpus.
-pub const CONTACT_STATIC_FRICTION: f64 = 0.6;
-
-/// Kinetic friction of cloth on a contact's surface, as a multiple of the normal correction (see the module docs).
-/// EXPERIMENT value, to be set from the corpus.
-pub const CONTACT_KINETIC_FRICTION: f64 = 0.5;
+/// The Coulomb coefficient of cloth on a contact's surface: the most of a contact's tangential slip over a substep that
+/// friction removes, as a multiple of the contact's normal correction (see the module docs). One value for static and
+/// kinetic friction: the stick and the slide branches meet where the slip is this much of the depth, so friction is one
+/// continuous function of the slip. Calibrated, not a material's (dry skin on textile measures 0.25 to 0.9: Derler and
+/// Gerhardt 2011, DOI 10.1007/s11249-011-9854-y; Temel, Johnson and Lloyd 2022, DOI 10.1007/s11249-021-01560-5):
+/// a position-level friction takes a particle's whole slip over a substep, and its depth is one substep's correction,
+/// not a force. The most that keeps golem_mcp's 40 sit cells at rest as without it and still stops the leather cape's
+/// chatter (golem_mcp issue 401).
+pub const CONTACT_FRICTION: f64 = 0.10;
 
 /// Positions and velocities of one cloth.
 #[derive(Debug, Clone, PartialEq)]
@@ -544,8 +553,7 @@ impl<T: Real> ClothSim<T> {
         // 8. Velocity: the position's move less, for each contact in the order it ran, the part of the particle's move
         // relative to its surface that the contact does not allow: all of its normal part (restitution 0) and its
         // tangential part by Coulomb friction (see the module docs).
-        let (mu_static, mu_kinetic) =
-            (T::from_f64(CONTACT_STATIC_FRICTION), T::from_f64(CONTACT_KINETIC_FRICTION));
+        let mu = T::from_f64(CONTACT_FRICTION);
         q.copy_from_slice(p);
         for c in contacts.iter() {
             let i = c.particle;
@@ -557,12 +565,7 @@ impl<T: Real> ClothSim<T> {
                 r[2] - c.normal[2] * normal_move,
             ];
             let slip_length = length(slip);
-            let removed = if slip_length <= mu_static * c.depth {
-                T::ONE
-            } else {
-                let share = (mu_kinetic * c.depth) / slip_length;
-                if share < T::ONE { share } else { T::ONE }
-            };
+            let removed = if slip_length <= mu * c.depth { T::ONE } else { (mu * c.depth) / slip_length };
             for k in 0..3 {
                 q[i][k] = (q[i][k] - c.normal[k] * normal_move) - slip[k] * removed;
             }
