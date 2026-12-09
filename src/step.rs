@@ -44,6 +44,14 @@ use crate::rig::Rig;
 use crate::{SUBSTEP_S, SUBSTEPS_PER_FRAME};
 use core::fmt;
 
+/// Static friction of cloth on a contact's surface, as a multiple of the normal correction (see the module docs).
+/// EXPERIMENT value, to be set from the corpus.
+pub const CONTACT_STATIC_FRICTION: f64 = 0.6;
+
+/// Kinetic friction of cloth on a contact's surface, as a multiple of the normal correction (see the module docs).
+/// EXPERIMENT value, to be set from the corpus.
+pub const CONTACT_KINETIC_FRICTION: f64 = 0.5;
+
 /// Positions and velocities of one cloth.
 #[derive(Debug, Clone, PartialEq)]
 pub struct State<T> {
@@ -129,7 +137,23 @@ pub struct ClothSim<T: Real> {
     pass: Vec<Colour>,
     p: Vec<[T; 3]>,
     pose: Pose<T>,
+    /// The pose of the substep before: where the surfaces a contact rests on were a substep ago.
+    before: Pose<T>,
+    /// The substep's contacts, in the order the projections ran.
+    contacts: Vec<Contact<T>>,
+    /// The positions the velocity is taken from: `p` less each contact's normal move.
+    q: Vec<[T; 3]>,
     report: FrameReport,
+}
+
+/// One projection of a one-sided constraint that moved a particle: the unit normal it pushed along, how far it pushed
+/// (the normal correction) and how far the surface it pushed onto moved over the substep.
+#[derive(Debug, Clone, Copy)]
+struct Contact<T: Real> {
+    particle: usize,
+    normal: [T; 3],
+    depth: T,
+    surface: [T; 3],
 }
 
 /// One colour of the constraint pass: the rows `start..end` of the distance rows, or of the bend stencils.
@@ -219,7 +243,23 @@ impl<T: Real> ClothSim<T> {
         };
         let p = vec![[T::ZERO; 3]; a.rest.len()];
         let pass = pass(&a.distance_colour_ends, &a.bend_colour_ends);
-        Self { dt, gravity_dt2, damping, distance_den, bend_wk, bend_den, pass, p, pose, report, rig }
+        let (before, contacts, q) = (pose.clone(), Vec::new(), p.clone());
+        Self {
+            dt,
+            gravity_dt2,
+            damping,
+            distance_den,
+            bend_wk,
+            bend_den,
+            pass,
+            p,
+            pose,
+            before,
+            contacts,
+            q,
+            report,
+            rig,
+        }
     }
 
     /// The rig this simulation runs.
@@ -274,17 +314,35 @@ impl<T: Real> ClothSim<T> {
         self.report.max_distance_pulls = 0;
         self.report.backstop_pushes = 0;
         self.report.ceiling_pushes = 0;
+        // The pose before the first substep is the first pose itself: the same arithmetic as every other, at t = 0.
+        Pose::lerp_into(first, last, T::ZERO, &mut self.before);
         for s in 0..count {
             let t = T::from_f64((s + 1) as f64 / count as f64);
             Pose::lerp_into(first, last, t, &mut self.pose);
             self.substep(state);
+            core::mem::swap(&mut self.pose, &mut self.before);
         }
         Ok(&self.report)
     }
 
     fn substep(&mut self, state: &mut State<T>) {
-        let Self { rig, dt, gravity_dt2, damping, distance_den, bend_wk, bend_den, pass, p, pose, report } =
-            self;
+        let Self {
+            rig,
+            dt,
+            gravity_dt2,
+            damping,
+            distance_den,
+            bend_wk,
+            bend_den,
+            pass,
+            p,
+            pose,
+            before,
+            contacts,
+            q,
+            report,
+        } = self;
+        contacts.clear();
         let a = rig.arrays();
         let w = &a.inverse_mass;
         let (x, v) = (&mut state.x, &mut state.v);
@@ -381,6 +439,15 @@ impl<T: Real> ClothSim<T> {
             let push = if inside { (-penetration) / dot(n, n) } else { T::ZERO };
             if inside {
                 report.backstop_pushes += 1;
+                let len = dot(n, n).sqrt();
+                let normal = [n[0] / len, n[1] / len, n[2] / len];
+                let moved = (-penetration) / len;
+                contacts.push(Contact {
+                    particle: i,
+                    normal,
+                    depth: moved,
+                    surface: sub(s, before.backstop_position[row]),
+                });
             }
             for k in 0..3 {
                 p[i][k] = q[k] + n[k] * push;
@@ -398,6 +465,15 @@ impl<T: Real> ClothSim<T> {
             let push = if outside { (-depth) / dot(n, n) } else { T::ZERO };
             if outside {
                 report.ceiling_pushes += 1;
+                let len = dot(n, n).sqrt();
+                let normal = [n[0] / len, n[1] / len, n[2] / len];
+                let moved = (-depth) / len;
+                contacts.push(Contact {
+                    particle: i,
+                    normal,
+                    depth: moved,
+                    surface: sub(s, before.ceiling_position[row]),
+                });
             }
             for k in 0..3 {
                 p[i][k] = q[k] + n[k] * push;
@@ -416,6 +492,9 @@ impl<T: Real> ClothSim<T> {
             let dr = ra - rb;
             let slope = dr / (ab2 * (ab2 - dr * dr)).sqrt();
             let (low, high) = capsule_box(ca, cb, if rb > ra { rb } else { ra });
+            // How far the axis's ends moved over the substep: the surface moves as the axis point it rests on.
+            let da = sub(ca, before.capsule_a[c]);
+            let db = sub(cb, before.capsule_b[c]);
             let mut pushes = 0;
             for i in 0..p.len() {
                 let at = p[i];
@@ -434,26 +513,63 @@ impl<T: Real> ClothSim<T> {
                     let along = if along < T::ZERO { T::ZERO } else { along };
                     let along = if along > T::ONE { T::ONE } else { along };
                     let q = [ca[0] + ab[0] * along, ca[1] + ab[1] * along, ca[2] + ab[2] * along];
-                    pushes += push_out(&mut p[i], q, ra + along * (rb - ra));
+                    if let Some((normal, depth)) = push_out(&mut p[i], q, ra + along * (rb - ra)) {
+                        pushes += 1;
+                        let surface = [
+                            da[0] + (db[0] - da[0]) * along,
+                            da[1] + (db[1] - da[1]) * along,
+                            da[2] + (db[2] - da[2]) * along,
+                        ];
+                        contacts.push(Contact { particle: i, normal, depth, surface });
+                    }
                 }
             }
             report.capsule_pushes[c] += pushes;
         }
         for (c, &radius) in a.sphere_radius_m.iter().enumerate() {
-            let q = pose.sphere_centre[c];
+            let centre = pose.sphere_centre[c];
+            let surface = sub(centre, before.sphere_centre[c]);
             let mut pushes = 0;
             for i in 0..p.len() {
                 if w[i] > T::ZERO {
-                    pushes += push_out(&mut p[i], q, radius);
+                    if let Some((normal, depth)) = push_out(&mut p[i], centre, radius) {
+                        pushes += 1;
+                        contacts.push(Contact { particle: i, normal, depth, surface });
+                    }
                 }
             }
             report.sphere_pushes[c] += pushes;
         }
 
-        // 8. Velocity.
+        // 8. Velocity: the position's move less, for each contact in the order it ran, the part of the particle's move
+        // relative to its surface that the contact does not allow: all of its normal part (restitution 0) and its
+        // tangential part by Coulomb friction (see the module docs).
+        let (mu_static, mu_kinetic) =
+            (T::from_f64(CONTACT_STATIC_FRICTION), T::from_f64(CONTACT_KINETIC_FRICTION));
+        q.copy_from_slice(p);
+        for c in contacts.iter() {
+            let i = c.particle;
+            let r = sub(sub(q[i], x[i]), c.surface);
+            let normal_move = dot(r, c.normal);
+            let slip = [
+                r[0] - c.normal[0] * normal_move,
+                r[1] - c.normal[1] * normal_move,
+                r[2] - c.normal[2] * normal_move,
+            ];
+            let slip_length = length(slip);
+            let removed = if slip_length <= mu_static * c.depth {
+                T::ONE
+            } else {
+                let share = (mu_kinetic * c.depth) / slip_length;
+                if share < T::ONE { share } else { T::ONE }
+            };
+            for k in 0..3 {
+                q[i][k] = (q[i][k] - c.normal[k] * normal_move) - slip[k] * removed;
+            }
+        }
         for i in 0..p.len() {
             for k in 0..3 {
-                v[i][k] = ((p[i][k] - x[i][k]) / *dt) * *damping;
+                v[i][k] = ((q[i][k] - x[i][k]) / *dt) * *damping;
                 x[i][k] = p[i][k];
             }
         }
@@ -461,18 +577,19 @@ impl<T: Real> ClothSim<T> {
 }
 
 /// A free particle inside `radius` of `nearest` goes to the sphere's surface, along the line from it; one exactly
-/// on `nearest` has no direction and stays. Returns 1 if it moved.
+/// on `nearest` has no direction and stays. Returns the unit normal it was pushed along, and how far, if it moved.
 #[inline(always)]
-fn push_out<T: Real>(p: &mut [T; 3], nearest: [T; 3], radius: T) -> u32 {
+fn push_out<T: Real>(p: &mut [T; 3], nearest: [T; 3], radius: T) -> Option<([T; 3], T)> {
     let d = sub(*p, nearest);
     let l = length(d);
     if l < radius && l > T::ZERO {
+        let n = [d[0] / l, d[1] / l, d[2] / l];
         for k in 0..3 {
-            p[k] = nearest[k] + (d[k] / l) * radius;
+            p[k] = nearest[k] + n[k] * radius;
         }
-        1
+        Some((n, radius - l))
     } else {
-        0
+        None
     }
 }
 
