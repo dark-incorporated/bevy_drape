@@ -91,7 +91,7 @@ hook made (the log has the same lines; tests and tools read the list).
 - **`ClothTimestep::Fixed(seconds)`**: that many seconds every frame, whatever the frame took. A recorded clip replays
   exactly. `Fixed(1.0 / 60.0)` is eight substeps a frame, which is exactly `ClothSim::step_frame`.
 
-The substep is 1/480 s and the iterations are one, always: the golden files fix it, and a file that names another step
+The substep is 1/480 s and the passes are one, always (a pass is a forward and a backward sweep of the colours): the golden files fix it, and a file that names another step
 is refused.
 
 ## What the game must know
@@ -149,8 +149,10 @@ ERROR bevy_drape::gltf: broken.glb: DARKINC_xpbd_cloth is ignored: cloth "garmen
 
 ## The step
 
-- **The step.** Eight substeps of one coloured Gauss-Seidel pass at 480 Hz: predict, distance, bend, tethers, max
-  distance, backstop, ceiling, capsules, spheres, velocity. [`ClothSim::step_frame`] is one 60 Hz frame; [`ClothSim::step_substeps`]
+- **The step.** Eight substeps of one coloured, symmetric Gauss-Seidel pass at 480 Hz: predict, distance and bend (each colour
+  forward and then back), tethers, max distance, backstop, ceiling, capsules, spheres, velocity. The pass is symmetric because a
+  one-way sweep is not self-adjoint and gained energy on a short hanging tube (`golem_mcp` issue 370; `src/step.rs` has the
+  measurements and sources, `tests/tube.rs` the repro). [`ClothSim::step_frame`] is one 60 Hz frame; [`ClothSim::step_substeps`]
   is any whole number of substeps; nothing allocates. The method is XPBD (DOI 10.1145/2994258.2994272) with small steps
   (10.1145/3309486.3340247), long range attachments (10.2312/SCA/SCA12/305-310) and Bergou's quadratic bend
   (10.2312/SGP/SGP06/227-230). A capsule is tapered (spec 4.2, `golem_mcp` issue 241): the hull of a sphere at each end,

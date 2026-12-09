@@ -1,10 +1,10 @@
-//! The XPBD step: eight substeps of one coloured Gauss-Seidel pass at 480 Hz, in `f32` or `f64`.
+//! The XPBD step: eight substeps of one coloured, symmetric Gauss-Seidel pass at 480 Hz, in `f32` or `f64`.
 //!
 //! This is `golem_blender.dressing.xpbd.step` (Python, `f64`) written again, operation for operation; the
 //! golden files in `tests/golden/` hold the two together, and `f64` matches them bit for bit. The method is
 //! XPBD (Macklin, Müller and Chentanez, DOI 10.1145/2994258.2994272) with small steps (Macklin et al., DOI
-//! 10.1145/3309486.3340247): one iteration per substep, so a constraint's multiplier starts every substep at
-//! 0 and is not stored. The per-edge stretch, the pins at inverse mass 0 and the velocity update are those of
+//! 10.1145/3309486.3340247): one pass per substep, so a constraint's multiplier starts every substep at
+//! 0 and is not stored. The pass is symmetric (see below). The per-edge stretch, the pins at inverse mass 0 and the velocity update are those of
 //! Müller et al., *Position based dynamics* (DOI 10.1016/j.jvcir.2007.01.005); the tethers are the long range
 //! attachments of Kim, Chentanez and Müller-Fischer (DOI 10.2312/SCA/SCA12/305-310); the bend is Bergou et
 //! al.'s quadratic model (DOI 10.2312/SGP/SGP06/227-230) as a vector constraint with a rest residual.
@@ -23,8 +23,9 @@
 //! its last (`a + (b - a) * t`, exact in binary), and does, in order:
 //!
 //! 1. **predict**: a free particle `p = (x + dt v) + g dt^2`; a pin `p = target`;
-//! 2. **distance**: every row, stretch and shear;
-//! 3. **bend**: every stencil, Bergou's quadratic bend with the rest residual;
+//! 2. **distance** and 3. **bend**, one symmetric pass: the colours of the distance rows (stretch and shear), then of the
+//!    bend stencils (Bergou's quadratic bend with the rest residual), forward, and then the same colours back, each once
+//!    (the last bend colour is not run twice running);
 //! 4. **tethers**: a particle farther than its length from its anchor goes to the sphere round the anchor;
 //! 5. **max distance**: the same, round the skinned position;
 //! 6. **backstop**: a particle behind the offset plane is pushed to it along the normal;
@@ -124,9 +125,49 @@ pub struct ClothSim<T: Real> {
     bend_wk: Vec<[T; 4]>,
     /// `alpha / dt^2 + sum_j w_j K_j K_j`, per stencil.
     bend_den: Vec<T>,
+    /// The colours of one substep's constraint pass, in order (see [`pass`]).
+    pass: Vec<Colour>,
     p: Vec<[T; 3]>,
     pose: Pose<T>,
     report: FrameReport,
+}
+
+/// One colour of the constraint pass: the rows `start..end` of the distance rows, or of the bend stencils.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Colour {
+    Distance(usize, usize),
+    Bend(usize, usize),
+}
+
+/// The colours of one substep's constraint pass: the distance colours then the bend colours, forward, and then the same
+/// colours back, the last one not run twice running. A palindrome: the pass is a symmetric Gauss-Seidel sweep.
+///
+/// Why symmetric. One forward Gauss-Seidel sweep is not self-adjoint in the mass metric: the correction it applies is not
+/// the gradient of any potential, so it does work on the cloth, and a damped, stiff, closed or over-braced net gains energy
+/// from it. Linearised about rest on a pinned 8 x 6 tube, a forward sweep's correction is 29 % non-conservative and the
+/// frame map's spectral radius 1.009 at 8 substeps and 1.28 at 32 (it pumps, x74 in 400 frames, and more with more
+/// substeps); the forward-and-back sweep's is 1e-9 and 0.86 and 0.80, under the 0.905 of the damping alone
+/// (`Ladvien/golem_mcp` issues 370 and 388, `tests/rest.rs`). Forward then backward is symmetric Gauss-Seidel, SSOR with
+/// relaxation 1 (Saad, *Iterative Methods for Sparse Linear Systems*, SIAM 2003, DOI 10.1137/1.9780898718003); XPBD's
+/// system, eq. 16 of Macklin, Müller and Chentanez (DOI 10.1145/2994258.2994272), is symmetric positive definite, which a
+/// symmetric sweep respects and a one-way sweep does not; Bridson, Fedkiw and Anderson (DOI 10.1145/566570.566623) note
+/// the bias of a Gauss-Seidel order. Repeating a forward sweep does not help (four forward iterations a substep still pump 24 of 50 tube and
+/// fabric cases), reversing it does not, and neither does alternating its direction.
+fn pass(distance_colour_ends: &[u32], bend_colour_ends: &[u32]) -> Vec<Colour> {
+    let mut forward = Vec::with_capacity(distance_colour_ends.len() + bend_colour_ends.len());
+    let mut start = 0;
+    for &end in distance_colour_ends {
+        forward.push(Colour::Distance(start, end as usize));
+        start = end as usize;
+    }
+    start = 0;
+    for &end in bend_colour_ends {
+        forward.push(Colour::Bend(start, end as usize));
+        start = end as usize;
+    }
+    let back: Vec<Colour> = forward.iter().rev().skip(1).copied().collect();
+    forward.extend(back);
+    forward
 }
 
 #[inline(always)]
@@ -177,7 +218,8 @@ impl<T: Real> ClothSim<T> {
             ..FrameReport::default()
         };
         let p = vec![[T::ZERO; 3]; a.rest.len()];
-        Self { dt, gravity_dt2, damping, distance_den, bend_wk, bend_den, p, pose, report, rig }
+        let pass = pass(&a.distance_colour_ends, &a.bend_colour_ends);
+        Self { dt, gravity_dt2, damping, distance_den, bend_wk, bend_den, pass, p, pose, report, rig }
     }
 
     /// The rig this simulation runs.
@@ -241,7 +283,8 @@ impl<T: Real> ClothSim<T> {
     }
 
     fn substep(&mut self, state: &mut State<T>) {
-        let Self { rig, dt, gravity_dt2, damping, distance_den, bend_wk, bend_den, p, pose, report } = self;
+        let Self { rig, dt, gravity_dt2, damping, distance_den, bend_wk, bend_den, pass, p, pose, report } =
+            self;
         let a = rig.arrays();
         let w = &a.inverse_mass;
         let (x, v) = (&mut state.x, &mut state.v);
@@ -257,35 +300,43 @@ impl<T: Real> ClothSim<T> {
             }
         }
 
-        // 2. Distance constraints, in the rig's order.
-        for (row, pair) in a.distance_pairs.iter().enumerate() {
-            let (ia, ib) = (pair[0] as usize, pair[1] as usize);
-            let (pa, pb) = (p[ia], p[ib]);
-            let d = sub(pa, pb);
-            let l = length(d);
-            if l > T::ZERO {
-                let delta = (a.distance_rest_m[row] - l) / distance_den[row];
-                let ca = w[ia] * delta;
-                let cb = w[ib] * delta;
-                for k in 0..3 {
-                    let n = d[k] / l;
-                    p[ia][k] = pa[k] + ca * n;
-                    p[ib][k] = pb[k] - cb * n;
+        // 2. and 3. Distance and bend: one symmetric pass, colour by colour.
+        for colour in pass.iter() {
+            match *colour {
+                Colour::Distance(start, end) => {
+                    for row in start..end {
+                        let pair = a.distance_pairs[row];
+                        let (ia, ib) = (pair[0] as usize, pair[1] as usize);
+                        let (pa, pb) = (p[ia], p[ib]);
+                        let d = sub(pa, pb);
+                        let l = length(d);
+                        if l > T::ZERO {
+                            let delta = (a.distance_rest_m[row] - l) / distance_den[row];
+                            let ca = w[ia] * delta;
+                            let cb = w[ib] * delta;
+                            for k in 0..3 {
+                                let n = d[k] / l;
+                                p[ia][k] = pa[k] + ca * n;
+                                p[ib][k] = pb[k] - cb * n;
+                            }
+                        }
+                    }
                 }
-            }
-        }
-
-        // 3. Bend stencils, in the rig's order.
-        for (row, ids) in a.bend_ids.iter().enumerate() {
-            let q = ids.map(|i| i as usize);
-            let (k, wk, den, rest) = (a.bend_k[row], bend_wk[row], bend_den[row], a.bend_rest_m[row]);
-            for axis in 0..3 {
-                let c = (((k[0] * p[q[0]][axis] + k[1] * p[q[1]][axis]) + k[2] * p[q[2]][axis])
-                    + k[3] * p[q[3]][axis])
-                    - rest[axis];
-                let delta = (-c) / den;
-                for j in 0..4 {
-                    p[q[j]][axis] = p[q[j]][axis] + wk[j] * delta;
+                Colour::Bend(start, end) => {
+                    for row in start..end {
+                        let q = a.bend_ids[row].map(|i| i as usize);
+                        let (k, wk, den, rest) =
+                            (a.bend_k[row], bend_wk[row], bend_den[row], a.bend_rest_m[row]);
+                        for axis in 0..3 {
+                            let c = (((k[0] * p[q[0]][axis] + k[1] * p[q[1]][axis]) + k[2] * p[q[2]][axis])
+                                + k[3] * p[q[3]][axis])
+                                - rest[axis];
+                            let delta = (-c) / den;
+                            for j in 0..4 {
+                                p[q[j]][axis] = p[q[j]][axis] + wk[j] * delta;
+                            }
+                        }
+                    }
                 }
             }
         }
