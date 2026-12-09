@@ -63,15 +63,14 @@ use sha2::{Digest, Sha256};
 /// The files' names and the sha256 `scripts/write_cloth_golden.py` printed for them (golem_mcp issue #327: format 4
 /// added the posed surfaces and the ceiling arrays to format 3, which gave a capsule a radius at each end (issue
 /// #241); the first three's expected positions are format 3's, and the ceiling's #327's before the taper, bit for
-/// bit). The ceiling's case is a flat patch between a body plane and a V-shaped plate, not the tube in a
-/// swinging cuff that golem's own ceiling test uses: the step gains energy on short hanging tubes
-/// (`dark-incorporated/bevy_drape` issue 15, `Ladvien/golem_mcp` issue 370), a defect of its own that a golden must
-/// not pin.
+/// bit; all four were rewritten when the step's pass became symmetric, `Ladvien/golem_mcp` issue 370). The
+/// ceiling's case is a flat patch between a body plane and a V-shaped plate, not the tube in a swinging cuff that
+/// golem's own ceiling test uses; the step no longer gains energy on a short hanging tube (`tests/tube.rs`).
 const GOLDENS: [(&str, &str); 4] = [
-    ("hanging_swing", "99dd3f0c6596e7b599fb88496812fa1decc29c6690b0768fa5ece0051baf66ae"),
-    ("capsule_push", "061b4a448dbd7d524a3c1535e5a74ce69531050fce1164e6cf09bb4985693777"),
-    ("tether_max_distance_backstop", "b311800d99040d9fa825b675eba5420ec4ca63bd96640103d4a405e4c15a0b72"),
-    ("ceiling_groove", "e45de9fb6014bba56856e1d27aab94a3a5f1f6360d0db3f44a0201a376ddcbff"),
+    ("hanging_swing", "b880d0b93d322c3725b18620233317d38b71dd0ff9f3fc2fb1ddc264397f1398"),
+    ("capsule_push", "89234086b9d44ceda8799cd1cf34dc8ffc6320f9866f8c87fca5c7fe55d266ea"),
+    ("tether_max_distance_backstop", "2f4fb36f702193b6d0decb13f3638263504ac84d40c0cbbe39dcc31ef02aba3a"),
+    ("ceiling_groove", "d9165a13069056a21517be2fdc5ec3e8bd82cdaadf7be27e120bd10d48809703"),
 ];
 
 /// The most a particle's position may differ from the reference in the last [`SETTLED_FRAMES`] frames, in metres.
