@@ -64,9 +64,17 @@ render = [
     "bevy/zstd_rust",
 ]
 
+# What `examples/dressed_character.rs` opens a window with: the render feature and the winit backend (X11 on Linux; on a Mac
+# and on Windows the feature is a no-op). Off by default, like `render`.
+window = ["render", "bevy/bevy_winit", "bevy/x11"]
+
 [[example]]
 name = "render"
 required-features = ["render"]
+
+[[example]]
+name = "dressed_character"
+required-features = ["window"]
 
 [[example]]
 name = "dump"
