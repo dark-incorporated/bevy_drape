@@ -304,14 +304,14 @@ impl<T: Real> ClothSim<T> {
         for colour in pass.iter() {
             match *colour {
                 Colour::Distance(start, end) => {
-                    for row in start..end {
+                    for (row, &den) in distance_den.iter().enumerate().take(end).skip(start) {
                         let pair = a.distance_pairs[row];
                         let (ia, ib) = (pair[0] as usize, pair[1] as usize);
                         let (pa, pb) = (p[ia], p[ib]);
                         let d = sub(pa, pb);
                         let l = length(d);
                         if l > T::ZERO {
-                            let delta = (a.distance_rest_m[row] - l) / distance_den[row];
+                            let delta = (a.distance_rest_m[row] - l) / den;
                             let ca = w[ia] * delta;
                             let cb = w[ib] * delta;
                             for k in 0..3 {
@@ -323,10 +323,9 @@ impl<T: Real> ClothSim<T> {
                     }
                 }
                 Colour::Bend(start, end) => {
-                    for row in start..end {
+                    for (row, &den) in bend_den.iter().enumerate().take(end).skip(start) {
                         let q = a.bend_ids[row].map(|i| i as usize);
-                        let (k, wk, den, rest) =
-                            (a.bend_k[row], bend_wk[row], bend_den[row], a.bend_rest_m[row]);
+                        let (k, wk, rest) = (a.bend_k[row], bend_wk[row], a.bend_rest_m[row]);
                         for axis in 0..3 {
                             let c = (((k[0] * p[q[0]][axis] + k[1] * p[q[1]][axis]) + k[2] * p[q[2]][axis])
                                 + k[3] * p[q[3]][axis])
