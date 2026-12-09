@@ -19,6 +19,7 @@
 use crate::SUBSTEP_S;
 use crate::export::SCALE_TOL;
 use crate::gltf::{ClothFaults, ClothGltfHandler};
+use crate::helpers::HelperBonesPlugin;
 use crate::skin::Skinning;
 use crate::stack::ClothStack;
 use bevy::app::{AnimationSystems, App, Plugin, PostUpdate};
@@ -186,6 +187,10 @@ impl Plugin for ClothPlugin {
             return;
         }
         app.init_resource::<GltfExtensionHandlers>().init_resource::<ClothFaults>();
+        // The helper bones run whenever a file has them, with or without a cloth: one plugin gives a game both.
+        if !app.is_plugin_added::<HelperBonesPlugin>() {
+            app.add_plugins(HelperBonesPlugin);
+        }
         let faults = app.world().resource::<ClothFaults>().clone();
         #[cfg(target_family = "wasm")]
         bevy::tasks::block_on(async {
@@ -226,16 +231,16 @@ impl Plugin for ClothPlugin {
 /// The entities whose local transforms make the skeleton's world matrices: every ancestor of a joint of a garment's
 /// skin, parents before children.
 #[derive(Debug, Default)]
-struct Chain {
+pub(crate) struct Chain {
     entities: Vec<Entity>,
     parent: Vec<Option<usize>>,
-    world: Vec<Mat4>,
-    /// Per cloth, the chain index of each joint of its skin.
-    joints: Vec<Vec<usize>>,
+    pub(crate) world: Vec<Mat4>,
+    /// Per skin, the chain index of each joint of it.
+    pub(crate) joints: Vec<Vec<usize>>,
 }
 
 impl Chain {
-    fn build(skins: &[Vec<Entity>], parents: &Query<&ChildOf>) -> Self {
+    pub(crate) fn build(skins: &[Vec<Entity>], parents: &Query<&ChildOf>) -> Self {
         let mut chain = Self::default();
         let mut index: HashMap<Entity, usize> = HashMap::new();
         let mut at = |entity: Entity, chain: &mut Self| -> usize {
@@ -266,7 +271,7 @@ impl Chain {
     }
 
     /// The world matrices from the local transforms, or the entity that has none.
-    fn refresh(&mut self, transforms: &Query<&Transform>) -> Result<(), Entity> {
+    pub(crate) fn refresh(&mut self, transforms: &Query<&Transform>) -> Result<(), Entity> {
         for i in 0..self.entities.len() {
             let local = transforms.get(self.entities[i]).map_err(|_| self.entities[i])?.to_matrix();
             self.world[i] = match self.parent[i] {

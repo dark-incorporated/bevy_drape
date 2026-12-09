@@ -353,6 +353,15 @@ cloth in `f64` (an evaluator, a Python binding) builds in seconds, not with the 
 (`app`, `export`, `headless`, `refusal`, `skin`) are `required-features = ["bevy"]`; `golden`, `pick`, `rig` and `kernel`
 run without it.
 
+## Helper bones (plate pauldrons)
+
+A golem file that dresses a character in plate pauldrons holds `DARKINC_helper_bones` 1.0 (`Ladvien/golem_mcp` issue 280): each lame is skinned rigidly to a *helper bone*, a node that is a child of the body's Arm joint and a joint of the garment's skin, and the helper's motion is a fixed blend of the Shoulder's and the Arm's. The plugin computes it every frame, after animation and before the skin is drawn (`HelperSystems::{Build, Refresh, Drive}`, ordered before `ClothSystems::Build` and `TransformSystems::Propagate`), so the lames follow the shoulder's skin where the skin turns as the Shoulder and the Arm do together, and are never rigid on the Arm alone.
+
+- **It runs whenever the file has the extension, with or without a cloth.** `ClothPlugin` adds `HelperBonesPlugin`; a game that wants only the helpers adds `HelperBonesPlugin` itself. A file with plate and no cape has no `ClothRuntime` and a `HelperRuntime`.
+- **The formula** is the one in golem's README ("The `DARKINC_helper_bones` extension"): with `G` a driver's global matrix relative to the skinned mesh's node and `IBM` its inverse bind matrix, `Q = rot(G) rot(IBM)` (the rotations with their scale taken out), `R = slerp(Q_shoulder, Q_arm, blend)` the short way, `c = (1 - blend) G_s IBM_s p + blend G_a IBM_a p` for the pivot `p`, and the helper's global matrix is `[R | c]`. `helper_global` is that in `f32`; `tests/helpers.rs` replays `tests/golden/helper_bones_golden.json`, which golem's reference (`golem_blender.dressing.helpers.helper_globals`) wrote from a body's pose over reach, hang, turn and walk frames and two constructed ones, to the tolerance the file states.
+- **The helper's node hangs from the Arm**, so a viewer that does not know the extension draws each lame rigid on the Arm, as a file without helper bones does.
+- **A scene the helpers cannot run on** is refused once, with `error!`, by rule and helper (`ClothFaults`, `HelperRejected`): a node that is not a child of its second driver, a driver that is not a joint of its skin, a blend outside [0, 1].
+
 ## Garment bones
 
 `examples/dump.rs` writes, for every frame, the particles and the matrices Bevy's skin draws each garment with (each
