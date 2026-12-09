@@ -47,6 +47,131 @@ that has it; with it, the mesh holds it as `ATTRIBUTE_GOLEM_HM08` (`Float32`). B
 attributes once, from the `GltfPlugin` the app is built with, so this is a method on that plugin, not something
 `ClothPlugin` can do for you.
 
+## Use a golem character in your game
+
+The steps from a golem file to a character in your game whose cape and skirt move by the cloth. `examples/dressed_character.rs`
+is this section as one program, with a headless mode that draws the clip and measures the cloth.
+
+1. **Make the files in golem** (`Ladvien/golem_mcp`). `dress_character` writes the dressed GLB: the character, each garment
+   skinned and textured, and for a cape or a skirt a grid of garment bones (`gb_<cloth>_...`) and the
+   `DARKINC_xpbd_cloth` extension (4.3, the version this crate reads). `apply_animation` or `animate_mesh` puts a clip
+   into a copy of it, keeping the extension and the bones, and names the clip. Take **that file**, the one `<name>.glb`;
+   `<name>.preview.glb` beside it is for Blender (it holds the cloth already baked as keys and none of the extension), and a
+   game does not need it. golem's README says what is in each file ("What a game receives").
+2. **Add the dependencies.** Bevy 0.20 and this crate (not on crates.io yet, so from git). Both must be the same Bevy
+   release line, `0.20`:
+
+   ```toml
+   [dependencies]
+   bevy = "0.20.1"
+   bevy_drape = { git = "https://github.com/dark-incorporated/bevy_drape" }
+   ```
+
+3. **Put the file where Bevy looks for assets**: `assets/walk.glb` next to `Cargo.toml`.
+4. **Add the plugin and load the file** (the whole program, `src/main.rs`). `ClothPlugin` reads the extension as the file loads;
+   the `GltfPlugin` setting registers golem's own vertex attribute, so Bevy does not warn about it on every mesh:
+
+   ```rust,ignore
+   use bevy::animation::{
+       AnimationPlayer,
+       graph::{AnimationGraph, AnimationGraphHandle},
+   };
+   use bevy::gltf::{Gltf, GltfAssetLabel, GltfPlugin};
+   use bevy::prelude::*;
+   use bevy::world_serialization::WorldAssetRoot;
+   use bevy_drape::{ClothPlugin, GolemAttributes};
+
+   const FILE: &str = "walk.glb";
+   const CLIP: &str = "walk"; // the name apply_animation / animate_mesh gave the clip
+
+   fn main() {
+       App::new()
+           .add_plugins((DefaultPlugins.set(GltfPlugin::default().with_golem_attributes()), ClothPlugin::default()))
+           .add_systems(Startup, setup)
+           .add_systems(Update, play)
+           .run();
+   }
+
+   #[derive(Resource)]
+   struct Character(Handle<Gltf>); // the file's clips, by name
+
+   fn setup(mut commands: Commands, assets: Res<AssetServer>) {
+       commands.insert_resource(Character(assets.load(FILE)));
+       commands.spawn(WorldAssetRoot(assets.load(GltfAssetLabel::Scene(0).from_asset(FILE))));
+       // a character of 1.7 m, in metres; the example frames any size
+       commands.spawn((Camera3d::default(), Transform::from_xyz(0.0, 1.0, 4.0).looking_at(Vec3::new(0.0, 0.9, 0.0), Vec3::Y)));
+       commands.spawn((DirectionalLight::default(), Transform::from_xyz(2.0, 4.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y)));
+   }
+   ```
+
+5. **Play a clip.** Bevy puts an `AnimationPlayer` on the scene of a glTF that has animations. Give it a graph of the clip
+   and loop it. You write nothing for the cloth: the plugin follows the skeleton the player moves (it runs after
+   `AnimationSystems`) and drives the garment bones from the cloth, and Bevy's GPU skinning draws the garments:
+
+   ```rust,ignore
+   fn play(
+       mut commands: Commands,
+       character: Res<Character>,
+       gltfs: Res<Assets<Gltf>>,
+       mut graphs: ResMut<Assets<AnimationGraph>>,
+       mut players: Query<(Entity, &mut AnimationPlayer), Without<AnimationGraphHandle>>,
+   ) {
+       let Some(gltf) = gltfs.get(&character.0) else { return };
+       for (entity, mut player) in &mut players {
+           let Some(clip) = gltf.named_animations.get(CLIP) else {
+               error!("no clip {CLIP:?}; the file's clips are {:?}", gltf.named_animations.keys().collect::<Vec<_>>());
+               return;
+           };
+           let (graph, node) = AnimationGraph::from_clip(clip.clone());
+           commands.entity(entity).insert(AnimationGraphHandle(graphs.add(graph)));
+           player.play(node).repeat();
+       }
+   }
+   ```
+
+6. **Run it** with `cargo run --release` from the project's folder (the first build compiles Bevy, several minutes; `cargo run`
+   is what tells Bevy to look for `assets/` next to `Cargo.toml`, a built binary started from elsewhere looks next to
+   itself). The cloth costs 1 to 2 ms of CPU a
+   frame for a cape and a skirt on one thread ([Cost](#cost)), so debug builds are slow.
+7. **See it without looking.** The example does the same and can also run headless, for a check or a CI job on a machine with
+   a GPU (Metal on a Mac, Vulkan elsewhere): `out=<dir>` draws every 30th frame of the clip into PNGs and writes `hem_cloth.json`,
+   how far each garment's hem has moved from the bind pose in every frame, in the pelvis's frame so that the walk itself is not
+   counted. `cloth=0` is the control, plain skinning with the plugin off, run the same way:
+
+   The example is a whole program, `examples/dressed_character.rs` of this repository (a git dependency's checkout holds it:
+   `~/.cargo/git/checkouts/bevy_drape-*/*/examples/`). Copy it over a fresh project's `src/main.rs`, or run it from a clone:
+
+   ```sh
+   # in a project whose src/main.rs is the example, and whose Cargo.toml is the one above:
+   cargo run --release -- glb=assets/walk.glb clip=walk                              # a window
+   cargo run --release -- glb=assets/walk.glb out=frames positions=1                 # headless: frames and the hems
+   cargo run --release -- glb=assets/walk.glb out=frames cloth=0 positions=1         # the control, plugin off
+
+   # in a clone of this repository (`window` is this crate's feature for it: `render` and Bevy's winit backend):
+   cargo run --release --features window --example dressed_character -- glb=walk.glb out=frames
+   ```
+
+   `yaw=90` looks from the side, where a cape swings; the frames' `every=` and the clip's `warmup=` are in the example's
+   header.
+
+**Units and space.** The cloth runs in world space in the file's own length unit, and the file's gravity is a world vector
+pointing down Y: a golem file is Y-up, as glTF is, so your scene must be. A character the game moves through the world drags
+its cloth. Put no scale on the character's root or on a joint: a scaled skeleton stops the cloth (one `warn!`, and it steps
+again when the scale is gone), because the step's lengths mean metres only under a rigid skin. Move the character by its root
+entity's `Transform` or by the clip's root motion, not by scaling.
+
+**What is refused, and why.** Each of these is a named error in the log, and the character still loads, plainly skinned and
+with no cloth:
+
+| You did | Refused as | Why |
+|---|---|---|
+| Dressed with an older golem | `spec_version_superseded` | a file older than 4.3 lacks what the step reads (the ceiling, the tapered capsules, the garment bones); dress again |
+| Keyed a garment bone in a clip you made | `garment_bone_keyed` | the cloth drives the bones, so a key would drive them twice; key the body's joints only |
+| Loaded the Blender preview as the game file | no cloth (no extension in it) | the preview is the cloth's motion baked as keys, for Blender; the game file has the extension |
+| Edited the file by hand | `accessor_not_in_the_glb_chunk`, `index_outside_its_array`, ... | the reader checks every array it reads, so a bad one is named, never guessed |
+
+The full list is [Refusals](#refusals).
+
 ## What the plugin does
 
 1. **At load** (`on_root` of Bevy's glTF extension hook): reads and checks the extension, takes its arrays from the GLB's
@@ -221,6 +346,7 @@ sim.step_frame(&mut state, &pose, &pose)?;
 |---|---|---|
 | `bevy` | yes | the engine: `ClothPlugin`, the glTF reader (`export`), the pose layer (`skin`) and the game's stack (`stack`) |
 | `render` | no | what `examples/render.rs` draws with (implies `bevy`) |
+| `window` | no | what `examples/dressed_character.rs` opens a window with: `render` and Bevy's winit backend |
 
 `default-features = false` leaves the step, `kernel` and `surface`, with no dependency at all: a library that runs the
 cloth in `f64` (an evaluator, a Python binding) builds in seconds, not with the engine. The tests that need the engine
