@@ -242,9 +242,11 @@ fn setup(
         commands.insert_resource(CaptureTarget(target));
     }
     commands.insert_resource(GlobalAmbientLight { color: Color::WHITE, brightness: 150.0, ..default() });
+    // The sun stands where the camera does, a little to its side and above, so every `yaw` is lit from the front.
+    let sun = Quat::from_rotation_y(cfg.yaw.to_radians()) * Vec3::new(2.0, 3.5, 4.0);
     commands.spawn((
         DirectionalLight { illuminance: 8000.0, shadow_maps_enabled: false, ..default() },
-        Transform::from_xyz(2.0, 3.5, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_translation(sun).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 }
 

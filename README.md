@@ -129,22 +129,30 @@ is this section as one program, with a headless mode that draws the clip and mea
    }
    ```
 
-6. **Run it** with `cargo run --release` (the first build compiles Bevy, several minutes). The cloth costs 1 to 2 ms of CPU a
+6. **Run it** with `cargo run --release` from the project's folder (the first build compiles Bevy, several minutes; `cargo run`
+   is what tells Bevy to look for `assets/` next to `Cargo.toml`, a built binary started from elsewhere looks next to
+   itself). The cloth costs 1 to 2 ms of CPU a
    frame for a cape and a skirt on one thread ([Cost](#cost)), so debug builds are slow.
 7. **See it without looking.** The example does the same and can also run headless, for a check or a CI job on a machine with
    a GPU (Metal on a Mac, Vulkan elsewhere): `out=<dir>` draws every 30th frame of the clip into PNGs and writes `hem_cloth.json`,
    how far each garment's hem has moved from the bind pose in every frame, in the pelvis's frame so that the walk itself is not
    counted. `cloth=0` is the control, plain skinning with the plugin off, run the same way:
 
+   The example is a whole program, `examples/dressed_character.rs` of this repository (a git dependency's checkout holds it:
+   `~/.cargo/git/checkouts/bevy_drape-*/*/examples/`). Copy it over a fresh project's `src/main.rs`, or run it from a clone:
+
    ```sh
-   # the example is a whole program: copy it over a fresh project's src/main.rs, or run it from a checkout
-   cargo run --release --features window --example dressed_character -- glb=assets/walk.glb clip=walk              # a window
-   cargo run --release --features window --example dressed_character -- glb=assets/walk.glb out=frames positions=1 # headless
-   cargo run --release --features window --example dressed_character -- glb=assets/walk.glb out=frames cloth=0 positions=1
+   # in a project whose src/main.rs is the example, and whose Cargo.toml is the one above:
+   cargo run --release -- glb=assets/walk.glb clip=walk                              # a window
+   cargo run --release -- glb=assets/walk.glb out=frames positions=1                 # headless: frames and the hems
+   cargo run --release -- glb=assets/walk.glb out=frames cloth=0 positions=1         # the control, plugin off
+
+   # in a clone of this repository (`window` is this crate's feature for it: `render` and Bevy's winit backend):
+   cargo run --release --features window --example dressed_character -- glb=walk.glb out=frames
    ```
 
-   `window` (the winit backend, with `render`) is a feature of this crate for the example's sake; in your game's own
-   Cargo.toml Bevy's default features give you the same.
+   `yaw=90` looks from the side, where a cape swings; the frames' `every=` and the clip's `warmup=` are in the example's
+   header.
 
 **Units and space.** The cloth runs in world space in the file's own length unit, and the file's gravity is a world vector
 pointing down Y: a golem file is Y-up, as glTF is, so your scene must be. A character the game moves through the world drags
