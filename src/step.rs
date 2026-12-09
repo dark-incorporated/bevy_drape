@@ -540,11 +540,11 @@ impl<T: Real> ClothSim<T> {
             let surface = sub(centre, before.sphere_centre[c]);
             let mut pushes = 0;
             for i in 0..p.len() {
-                if w[i] > T::ZERO {
-                    if let Some((normal, depth)) = push_out(&mut p[i], centre, radius) {
-                        pushes += 1;
-                        contacts.push(Contact { particle: i, normal, depth, surface });
-                    }
+                if w[i] > T::ZERO
+                    && let Some((normal, depth)) = push_out(&mut p[i], centre, radius)
+                {
+                    pushes += 1;
+                    contacts.push(Contact { particle: i, normal, depth, surface });
                 }
             }
             report.sphere_pushes[c] += pushes;
